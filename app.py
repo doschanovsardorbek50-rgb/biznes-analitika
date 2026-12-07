@@ -87,21 +87,24 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
-BRAND_LOGO_SVG = """
-<svg width="34" height="34" viewBox="0 0 36 36" fill="none" xmlns="http://www.w3.org/2000/svg">
-  <rect width="36" height="36" rx="10" fill="url(#by_grad)"/>
-  <path d="M10 24.5V17.5C10 16.95 10.45 16.5 11 16.5H13.5C14.05 16.5 14.5 16.95 14.5 17.5V24.5" stroke="white" stroke-width="2.1" stroke-linecap="round"/>
-  <path d="M16.25 24.5V13.5C16.25 12.95 16.7 12.5 17.25 12.5H19.75C20.3 12.5 20.75 12.95 20.75 13.5V24.5" stroke="white" stroke-width="2.1" stroke-linecap="round"/>
-  <path d="M22.5 24.5V10.5C22.5 9.95 22.95 9.5 23.5 9.5H25.2C25.75 9.5 26.2 9.95 26.2 10.5V24.5" stroke="#93C5FD" stroke-width="2.1" stroke-linecap="round"/>
-  <line x1="8.5" y1="25.5" x2="27.5" y2="25.5" stroke="white" stroke-width="1.9" stroke-linecap="round"/>
-  <defs>
-    <linearGradient id="by_grad" x1="0" y1="0" x2="36" y2="36" gradientUnits="userSpaceOnUse">
-      <stop stop-color="#0F172A"/>
-      <stop offset="1" stop-color="#2563EB"/>
-    </linearGradient>
-  </defs>
-</svg>
-"""
+def brand_logo_svg(size: int = 36) -> str:
+    return (
+        f'<svg width="{size}" height="{size}" viewBox="0 0 36 36" fill="none" xmlns="http://www.w3.org/2000/svg">'
+        f'<rect width="36" height="36" rx="10" fill="url(#by_grad_{size})"/>'
+        f'<path d="M10 24.5V17.5C10 16.95 10.45 16.5 11 16.5H13.5C14.05 16.5 14.5 16.95 14.5 17.5V24.5" stroke="white" stroke-width="2.1" stroke-linecap="round"/>'
+        f'<path d="M16.25 24.5V13.5C16.25 12.95 16.7 12.5 17.25 12.5H19.75C20.3 12.5 20.75 12.95 20.75 13.5V24.5" stroke="white" stroke-width="2.1" stroke-linecap="round"/>'
+        f'<path d="M22.5 24.5V10.5C22.5 9.95 22.95 9.5 23.5 9.5H25.2C25.75 9.5 26.2 9.95 26.2 10.5V24.5" stroke="#93C5FD" stroke-width="2.1" stroke-linecap="round"/>'
+        f'<line x1="8.5" y1="25.5" x2="27.5" y2="25.5" stroke="white" stroke-width="1.9" stroke-linecap="round"/>'
+        f'<defs><linearGradient id="by_grad_{size}" x1="0" y1="0" x2="36" y2="36" gradientUnits="userSpaceOnUse">'
+        f'<stop stop-color="#0F172A"/><stop offset="1" stop-color="#2563EB"/>'
+        f'</linearGradient></defs></svg>'
+    )
+
+
+def render_html(markup: str):
+    """HTML ichidagi ortiqcha bo'sh joylarni tozalab chiqaradi (Markdown kod bloki xatosini 100% oldini oladi)."""
+    compact = "".join(line.strip() for line in markup.splitlines() if line.strip())
+    st.markdown(compact, unsafe_allow_html=True)
 
 CUSTOM_CSS = """
 <style>
@@ -135,7 +138,7 @@ CUSTOM_CSS = """
         background-color: var(--bg-page);
     }
     .block-container {
-        padding-top: 1.5rem !important;
+        padding-top: 3.4rem !important;
         padding-bottom: 3rem !important;
         max-width: 1260px;
     }
@@ -505,36 +508,44 @@ CUSTOM_CSS = """
     }
     .callout-box b { color: #0F172A; }
 
-    /* Zamonaviy Segmented Tablar */
-    .stTabs [data-baseweb="tab-list"] {
-        gap: 4px;
-        background-color: #F1F5F9;
-        padding: 4px;
-        border-radius: 11px;
-        border: 1px solid #E2E8F0;
-        width: fit-content;
-        max-width: 100%;
+    /* Zamonaviy Segmented Tablar (barcha Streamlit versiyalari uchun qizil chiziqsiz) */
+    div[data-baseweb="tab-list"] {
+        gap: 4px !important;
+        background-color: #F1F5F9 !important;
+        padding: 4px !important;
+        border-radius: 11px !important;
+        border: 1px solid #E2E8F0 !important;
+        width: fit-content !important;
+        max-width: 100% !important;
     }
-    .stTabs [data-baseweb="tab"] {
+    button[data-baseweb="tab"],
+    div[data-baseweb="tab-list"] button {
         background-color: transparent !important;
         border: none !important;
         border-radius: 8px !important;
-        padding: 7px 14px !important;
+        padding: 7px 15px !important;
         font-size: 0.86rem !important;
         font-weight: 600 !important;
         color: #475569 !important;
         height: auto !important;
     }
-    .stTabs [data-baseweb="tab"]:hover {
+    button[data-baseweb="tab"]:hover {
         color: #0F172A !important;
     }
-    .stTabs [aria-selected="true"] {
+    button[data-baseweb="tab"][aria-selected="true"] {
         background-color: #FFFFFF !important;
-        color: #0F172A !important;
-        box-shadow: 0 1px 3px rgba(15, 23, 42, 0.08) !important;
+        color: #1D4ED8 !important;
+        box-shadow: 0 1px 3px rgba(15, 23, 42, 0.10) !important;
     }
-    .stTabs [data-baseweb="tab-highlight"] {
+    button[data-baseweb="tab"][aria-selected="true"] p {
+        color: #1D4ED8 !important;
+        font-weight: 600 !important;
+    }
+    div[data-baseweb="tab-highlight"],
+    div[data-baseweb="tab-border"] {
         display: none !important;
+        background-color: transparent !important;
+        height: 0 !important;
     }
 
     /* Standart st.metric kartalarini moslashtirish */
@@ -663,22 +674,21 @@ def style_plotly_fig(fig: go.Figure, height: int = 340, yaxis_title: str = "", s
 
 def render_kpi_card(label: str, value: str, note: str, tone: str = "muted"):
     tone_cls = {"good": "kpi-good", "warn": "kpi-warn", "bad": "kpi-bad"}.get(tone, "kpi-muted")
-    st.markdown(
+    render_html(
         f"""
         <div class="kpi-card">
             <div class="kpi-label">{label}</div>
             <div class="kpi-value">{value}</div>
             <span class="kpi-pill {tone_cls}">{note}</span>
         </div>
-        """,
-        unsafe_allow_html=True,
+        """
     )
 
 
 def render_issue_card(idx: int, item: dict):
     sev_cls = "sev-high" if item["daraja"] == "Yuqori" else ("sev-mid" if item["daraja"] == "O'rta" else "sev-low")
     sev_lbl = "Yuqori xavf" if item["daraja"] == "Yuqori" else ("O'rta ustuvorlik" if item["daraja"] == "O'rta" else "Tavsiya")
-    st.markdown(
+    render_html(
         f"""
         <div class="issue-card">
             <div class="issue-top">
@@ -690,8 +700,7 @@ def render_issue_card(idx: int, item: dict):
             <div class="issue-action"><b>Harakat:</b> {item['yechim']}</div>
             <span class="issue-impact">Kutilayotgan natija: {item['samara_matn']}</span>
         </div>
-        """,
-        unsafe_allow_html=True,
+        """
     )
 
 
@@ -720,15 +729,14 @@ def _fmt_delta_note(delta_pct, fallback_note: str, prev_label: str) -> tuple:
 def render_auth_screen():
     _, center, _ = st.columns([1.05, 1.3, 1.05])
     with center:
-        st.markdown(
+        render_html(
             f"""
             <div class="auth-brand">
-                {BRAND_LOGO_SVG}
+                {brand_logo_svg(44)}
                 <div class="auth-title">Biznes Yordamchi</div>
                 <p class="auth-sub">Kichik va o'rta biznes uchun sodda moliyaviy nazorat, soliq hisobi va 360° diagnostika</p>
             </div>
-            """,
-            unsafe_allow_html=True,
+            """
         )
 
         with st.container(border=True):
@@ -778,15 +786,14 @@ def render_auth_screen():
                 st.rerun()
 
         db_txt = "Bulutli saqlash faol (Supabase)" if is_postgres() else "Lokal rejim (SQLite)"
-        st.markdown(
+        render_html(
             f"""
             <div class="auth-trust">
                 <span>● {db_txt}</span>
                 <span>● Shifrlangan ulanish</span>
                 <span>● 7 kunlik avto-sessiya</span>
             </div>
-            """,
-            unsafe_allow_html=True,
+            """
         )
         err = get_db_status().get("error")
         if err:
@@ -832,17 +839,16 @@ def main():
 
     # --- CHAP TOMONDAGI MINIMALIST SAAS SIDEBAR ---
     with st.sidebar:
-        st.markdown(
+        render_html(
             f"""
             <div class="brand-bar">
-                {BRAND_LOGO_SVG}
+                {brand_logo_svg(34)}
                 <div>
                     <div class="brand-name">Biznes Yordamchi</div>
                     <div class="brand-tag">Moliyaviy boshqaruv tizimi</div>
                 </div>
             </div>
-            """,
-            unsafe_allow_html=True,
+            """
         )
 
         comp_labels = {
@@ -914,7 +920,7 @@ def main():
         # Pastki foydalanuvchi profili kartasi
         role_sub = "Vaqtinchalik mehmon" if is_guest else f"@{user['username']}"
         role_cls = "role-boss" if is_boss else "role-acc"
-        st.markdown(
+        render_html(
             f"""
             <div class="account-card">
                 <div class="account-row">
@@ -926,8 +932,7 @@ def main():
                 </div>
                 {render_db_status_inline()}
             </div>
-            """,
-            unsafe_allow_html=True,
+            """
         )
 
         if not is_guest:
@@ -986,7 +991,7 @@ def main():
     score_cls = {"good": "meta-pill-score-good", "warn": "meta-pill-score-warn", "bad": "meta-pill-score-bad"}.get(res["holat_turi"], "")
 
     with h_left:
-        st.markdown(
+        render_html(
             f"""
             <div style="margin-bottom: 14px;">
                 <h1 class="page-title">{menu}</h1>
@@ -997,8 +1002,7 @@ def main():
                     <span class="meta-pill {score_cls}">Sog'lomlik: {res['umumiy_ball']:.0f}/100</span>
                 </div>
             </div>
-            """,
-            unsafe_allow_html=True,
+            """
         )
 
     # =====================================================
@@ -1006,14 +1010,13 @@ def main():
     # =====================================================
     if menu == "Bosh sahifa":
         if tx_df.empty:
-            st.markdown(
+            render_html(
                 """
                 <div class="callout-box">
                     <b>Shaxsiy kabinetingiz tayyor.</b> Tizim qanday ishlashini darhol ko'rish uchun 60 kunlik namuna ma'lumotlarni yuklang
                     yoki chap menyudan <b>Ma'lumot kiritish</b> / <b>1C integratsiya</b> bo'limiga o'ting.
                 </div>
-                """,
-                unsafe_allow_html=True,
+                """
             )
             b1, _ = st.columns([1, 2.2])
             if b1.button("60 kunlik namuna ma'lumotni yuklash", type="primary", use_container_width=True):
@@ -1105,14 +1108,13 @@ def main():
         tabs_in = st.tabs(tabs_list)
 
         with tabs_in[0]:
-            st.markdown(
+            render_html(
                 """
                 <div class="callout-box">
                     <b>4 varaqli tayyor shablon:</b> Savdo, Doimiy xarajatlar (ijara, oylik, kommunal), Qarzlar va Ombor
                     bitta Excel faylida qabul qilinadi. Bo'sh qatorlar avtomatik tozalanadi.
                 </div>
-                """,
-                unsafe_allow_html=True,
+                """
             )
             with st.container(border=True):
                 col_dl, col_demo = st.columns(2)
@@ -1609,14 +1611,13 @@ def main():
         tab_1c_file, tab_1c_odata, tab_1c_bridge = st.tabs(["1C Excel yuklash", "Jonli OData ulanish", "Lokal 1C ko'prik"])
 
         with tab_1c_file:
-            st.markdown(
+            render_html(
                 """
                 <div class="callout-box">
                     <b>1C:Buxgalteriya 8.3, 1C:UT va 1UZ hisobotlari:</b> <i>Валовая прибыль, Взаиморасчеты / ОСВ</i> va
                     <i>Остатки товаров</i> fayllarini tahrirlamasdan yuklang — shapka va <i>Итого</i> qatorlari avtomatik tozalanadi.
                 </div>
-                """,
-                unsafe_allow_html=True,
+                """
             )
             with st.container(border=True):
                 sc1, sc2 = st.columns([1.2, 1])
@@ -1769,14 +1770,13 @@ def main():
     # 8-BO'LIM: JAMOA VA ROLLAR
     # =====================================================
     elif menu == "Jamoa va rollar":
-        st.markdown(
+        render_html(
             """
             <div class="callout-box">
                 <b>Rollar taqsimoti:</b> <b>Buxgalter</b> faqat ma'lumot kiritish, 1C yuklash va qarz/ombor nazoratini ko'radi.
                 <b>Rahbar</b> esa sof foyda, soliq tahlili, 360° diagnostika va jamoani to'liq boshqaradi.
             </div>
-            """,
-            unsafe_allow_html=True,
+            """
         )
         if is_guest:
             st.warning("Jamoa qo'shish uchun doimiy hisob bilan ro'yxatdan o'ting.")
