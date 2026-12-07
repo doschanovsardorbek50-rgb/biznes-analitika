@@ -5,9 +5,13 @@ import os
 import re
 import secrets
 import sqlite3
+import base64
+import json
 import ssl
+import urllib.error
+import urllib.request
 from datetime import date, datetime, timedelta
-from urllib.parse import unquote, urlparse
+from urllib.parse import quote, unquote, urlparse
 
 import numpy as np
 import pandas as pd
@@ -483,6 +487,22 @@ def _create_pg_tables(conn):
         )
         """
     )
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS onec_settings (
+            company_id INTEGER PRIMARY KEY,
+            config_type TEXT DEFAULT '1C:Buxgalteriya 8.3 / 1UZ',
+            odata_url TEXT DEFAULT '',
+            odata_user TEXT DEFAULT '',
+            odata_pass TEXT DEFAULT '',
+            sales_entity TEXT DEFAULT 'Document_РеализацияТоваровУслуг',
+            inv_entity TEXT DEFAULT 'AccumulationRegister_ТоварыНаСкладах_Balance',
+            debts_entity TEXT DEFAULT 'AccumulationRegister_РасчетыСПокупателями_Balance',
+            last_sync_at TEXT DEFAULT '',
+            last_sync_status TEXT DEFAULT ''
+        )
+        """
+    )
     conn.commit()
 
 
@@ -608,6 +628,22 @@ def _create_sqlite_tables(conn):
         )
         """
     )
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS onec_settings (
+            company_id INTEGER PRIMARY KEY,
+            config_type TEXT DEFAULT '1C:Buxgalteriya 8.3 / 1UZ',
+            odata_url TEXT DEFAULT '',
+            odata_user TEXT DEFAULT '',
+            odata_pass TEXT DEFAULT '',
+            sales_entity TEXT DEFAULT 'Document_РеализацияТоваровУслуг',
+            inv_entity TEXT DEFAULT 'AccumulationRegister_ТоварыНаСкладах_Balance',
+            debts_entity TEXT DEFAULT 'AccumulationRegister_РасчетыСПокупателями_Balance',
+            last_sync_at TEXT DEFAULT '',
+            last_sync_status TEXT DEFAULT ''
+        )
+        """
+    )
     conn.commit()
 
 
@@ -662,7 +698,7 @@ def cleanup_old_guests(hours: int = 48):
             cur.execute(_sql("SELECT id FROM companies WHERE user_id = ?"), (uid,))
             cids = [int(r[0]) for r in cur.fetchall()]
             for cid in cids:
-                for tbl in ("transactions", "debts", "inventory", "company_profile"):
+                for tbl in ("transactions", "debts", "inventory", "company_profile", "onec_settings"):
                     cur.execute(_sql(f"DELETE FROM {tbl} WHERE company_id = ?"), (cid,))
             cur.execute(_sql("DELETE FROM companies WHERE user_id = ?"), (uid,))
             cur.execute(_sql("DELETE FROM users WHERE id = ?"), (uid,))
@@ -844,7 +880,7 @@ def delete_company(company_id: int, user_id: int):
         cur = conn.cursor()
         cur.execute(_sql("SELECT id FROM companies WHERE id = ? AND user_id = ?"), (int(company_id), int(user_id)))
         if cur.fetchone() is not None:
-            for tbl in ("transactions", "debts", "inventory", "company_profile"):
+            for tbl in ("transactions", "debts", "inventory", "company_profile", "onec_settings"):
                 cur.execute(_sql(f"DELETE FROM {tbl} WHERE company_id = ?"), (int(company_id),))
             cur.execute(_sql("DELETE FROM companies WHERE id = ? AND user_id = ?"), (int(company_id), int(user_id)))
             conn.commit()
@@ -1382,6 +1418,783 @@ def parse_uploaded_excel(file_bytes: bytes) -> dict:
 
     return result
 
+
+
+# =========================================================
+# 4.1. 1C INTEGRATSIYA (SMART IMPORT + JONLI ODATA API + LOKAL KO'PRIK)
+# =========================================================
+ONEC_PRESETS = {
+    "1C:Buxgalteriya 8.3 / 1UZ": {
+        "sales_entity": "Document_РеализацияТоваровУслуг",
+        "inv_entity": "AccumulationRegister_ТоварыНаСкладах_Balance",
+        "debts_entity": "AccumulationRegister_РасчетыСПокупателями_Balance",
+    },
+    "1C:Savdo Boshqaruvi (УТ 11)": {
+        "sales_entity": "AccumulationRegister_ВыручкаИСебестоимостьПродаж",
+        "inv_entity": "AccumulationRegister_ТоварыНаСкладах_Balance",
+        "debts_entity": "AccumulationRegister_РасчетыСКлиентами_Balance",
+    },
+    "1C:Korxona Boshqaruvi (УНФ)": {
+        "sales_entity": "AccumulationRegister_Продажи",
+        "inv_entity": "AccumulationRegister_ЗапасыНаСкладах_Balance",
+        "debts_entity": "AccumulationRegister_РасчетыСПокупателями_Balance",
+    },
+    "Maxsus (Qo'lda kiritish)": {
+        "sales_entity": "Document_РеализацияТоваровУслуг",
+        "inv_entity": "AccumulationRegister_ТоварыНаСкладах_Balance",
+        "debts_entity": "AccumulationRegister_РасчетыСКлиентами_Balance",
+    },
+}
+
+DEFAULT_ONEC_SETTINGS = {
+    "config_type": "1C:Buxgalteriya 8.3 / 1UZ",
+    "odata_url": "",
+    "odata_user": "",
+    "odata_pass": "",
+    "sales_entity": "Document_РеализацияТоваровУслуг",
+    "inv_entity": "AccumulationRegister_ТоварыНаСкладах_Balance",
+    "debts_entity": "AccumulationRegister_РасчетыСПокупателями_Balance",
+    "last_sync_at": "",
+    "last_sync_status": "",
+}
+
+
+def load_onec_settings(company_id: int) -> dict:
+    conn = get_conn()
+    try:
+        cur = conn.cursor()
+        cur.execute(_sql("SELECT * FROM onec_settings WHERE company_id = ?"), (int(company_id),))
+        row = _fetch_one_dict(cur)
+        res = dict(DEFAULT_ONEC_SETTINGS)
+        if row is not None:
+            for k in DEFAULT_ONEC_SETTINGS:
+                if k in row and row[k] is not None:
+                    res[k] = str(row[k])
+        return res
+    finally:
+        conn.close()
+
+
+def save_onec_settings(company_id: int, data: dict):
+    conn = get_conn()
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            _sql(
+                """
+                INSERT INTO onec_settings (
+                    company_id, config_type, odata_url, odata_user, odata_pass,
+                    sales_entity, inv_entity, debts_entity, last_sync_at, last_sync_status
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(company_id) DO UPDATE SET
+                    config_type=excluded.config_type,
+                    odata_url=excluded.odata_url,
+                    odata_user=excluded.odata_user,
+                    odata_pass=excluded.odata_pass,
+                    sales_entity=excluded.sales_entity,
+                    inv_entity=excluded.inv_entity,
+                    debts_entity=excluded.debts_entity,
+                    last_sync_at=excluded.last_sync_at,
+                    last_sync_status=excluded.last_sync_status
+                """
+            ),
+            (
+                int(company_id),
+                str(data.get("config_type", DEFAULT_ONEC_SETTINGS["config_type"])),
+                str(data.get("odata_url", "")).strip(),
+                str(data.get("odata_user", "")).strip(),
+                str(data.get("odata_pass", "")),
+                str(data.get("sales_entity", DEFAULT_ONEC_SETTINGS["sales_entity"])).strip(),
+                str(data.get("inv_entity", DEFAULT_ONEC_SETTINGS["inv_entity"])).strip(),
+                str(data.get("debts_entity", DEFAULT_ONEC_SETTINGS["debts_entity"])).strip(),
+                str(data.get("last_sync_at", "")),
+                str(data.get("last_sync_status", "")),
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def build_1c_sample_excel() -> bytes:
+    """1C:Buxgalteriya / 1C:UT formatiga aynan o'xshash 3 varaqli namuna hisobot yaratadi."""
+    today = date.today()
+    p_start = (today - timedelta(days=30)).strftime("%d.%m.%Y")
+    p_end = today.strftime("%d.%m.%Y")
+
+    sales_rows = [
+        ["Валовая прибыль предприятия (1C:Управление торговлей)", "", "", "", "", "", ""],
+        [f"Период: {p_start} - {p_end}", "", "", "", "", "", ""],
+        ["Организация: ООО TexnoSavdo", "", "", "", "", "", ""],
+        ["", "", "", "", "", "", ""],
+        ["Дата", "Подразделение", "Номенклатура", "Количество", "Выручка", "Себестоимость", "Доп. расходы"],
+        [(today - timedelta(days=25)).strftime("%d.%m.%Y"), "Noutbuklar", "Lenovo IdeaPad 3", 4, 28800000, 23200000, 1200000],
+        [(today - timedelta(days=20)).strftime("%d.%m.%Y"), "Smartfonlar", "Samsung Galaxy A55", 6, 27000000, 22200000, 950000],
+        [(today - timedelta(days=15)).strftime("%d.%m.%Y"), "Monitorlar", "Dell 24 Monitor", 5, 12000000, 9500000, 500000],
+        [(today - timedelta(days=10)).strftime("%d.%m.%Y"), "Printerlar", "HP LaserJet M111w", 2, 4600000, 4500000, 400000],
+        [(today - timedelta(days=4)).strftime("%d.%m.%Y"), "Aksessuarlar", "Sichqoncha va Klaviatura", 25, 6250000, 3750000, 350000],
+        ["Итого", "", "", 42, 78650000, 63150000, 3400000],
+    ]
+
+    debts_rows = [
+        ["Оборотно-сальдовая ведомость по контрагентам (1C:Бухгалтерия 8.3)", "", "", ""],
+        [f"На дату: {p_end}", "", "", ""],
+        ["", "", "", ""],
+        ["Контрагент", "Конечное сальдо Дебет", "Конечное сальдо Кредит", "Срок оплаты"],
+        ["MegaSavdo MChJ", 19500000, 0, (today - timedelta(days=10)).strftime("%d.%m.%Y")],
+        ["Buxoro Ofis Markazi", 8400000, 0, (today + timedelta(days=14)).strftime("%d.%m.%Y")],
+        ["TexnoImport Ulgurji", 0, 16200000, (today + timedelta(days=7)).strftime("%d.%m.%Y")],
+        ["Tezkor Logistika MChJ", 0, 3900000, (today - timedelta(days=3)).strftime("%d.%m.%Y")],
+        ["Итого", 27900000, 20100000, ""],
+    ]
+
+    inv_rows = [
+        ["Ведомость по товарам на складах (1C)", "", "", "", ""],
+        [f"На дату: {p_end}", "", "", "", ""],
+        ["", "", "", "", ""],
+        ["Номенклатура", "Склад", "Конечный остаток", "Стоимость остатка", "Последняя продажа"],
+        ["Lenovo IdeaPad 3", "Asosiy ombor", 6, 34800000, (today - timedelta(days=5)).strftime("%d.%m.%Y")],
+        ["Samsung Galaxy A55", "Asosiy ombor", 10, 37000000, (today - timedelta(days=6)).strftime("%d.%m.%Y")],
+        ["Eski VGA Kabel 3m", "Eski tovarlar", 40, 1400000, (today - timedelta(days=120)).strftime("%d.%m.%Y")],
+        ["Всего", "", 56, 73200000, ""],
+    ]
+
+    buf = io.BytesIO()
+    with pd.ExcelWriter(buf, engine="openpyxl") as writer:
+        pd.DataFrame(sales_rows).to_excel(writer, sheet_name="Валовая прибыль", index=False, header=False)
+        pd.DataFrame(debts_rows).to_excel(writer, sheet_name="Взаиморасчеты", index=False, header=False)
+        pd.DataFrame(inv_rows).to_excel(writer, sheet_name="Остатки товаров", index=False, header=False)
+    return buf.getvalue()
+
+
+_ONEC_HEADER_KEYWORDS = (
+    "номенклатура", "товар", "наименование", "услуга", "mahsulot", "nomi",
+    "количество", "кол-во", "miqdor", "soni",
+    "выручка", "сумма продажи", "продажа", "tushum", "savdo", "revenue",
+    "себестоимость", "tannarx", "cogs", "закупка",
+    "расходы", "затраты", "xarajat", "opex",
+    "контрагент", "покупатель", "поставщик", "клиент", "hamkor", "mijoz",
+    "дебет", "кредит", "задолженность", "сальдо", "долг",
+    "конечный остаток", "остаток", "в наличии", "qoldiq", "стоимость", "цена", "сумма", "дата", "sana",
+)
+
+_ONEC_SUMMARY_WORDS = (
+    "итого", "всего", "общий итог", "jami", "umumiy", "total", "в том числе", "итог по"
+)
+
+
+def _is_summary_row(text: str) -> bool:
+    tl = str(text or "").strip().lower()
+    if not tl:
+        return False
+    return any(tl == w or tl.startswith(w + " ") or tl.startswith(w + ":") for w in _ONEC_SUMMARY_WORDS)
+
+
+def _detect_1c_header_row(raw_df: pd.DataFrame) -> int:
+    """1C hisobotining tepasidagi matnli 'shapka'ni tashlab, haqiqiy ustunlar qatorini topadi."""
+    best_idx = 0
+    best_score = -1
+    max_scan = min(len(raw_df), 25)
+    for idx in range(max_scan):
+        vals = [str(v).strip().lower() for v in raw_df.iloc[idx].tolist() if pd.notna(v) and str(v).strip()]
+        if len(vals) < 2:
+            continue
+        score = sum(1 for cell in vals if any(kw in cell for kw in _ONEC_HEADER_KEYWORDS))
+        if score > best_score:
+            best_score = score
+            best_idx = idx
+    return best_idx if best_score >= 2 else 0
+
+
+def _clean_1c_date(val) -> str:
+    if val is None or (isinstance(val, float) and np.isnan(val)):
+        return date.today().strftime("%Y-%m-%d")
+    if isinstance(val, (datetime, date, pd.Timestamp)):
+        try:
+            if pd.isna(val):
+                return date.today().strftime("%Y-%m-%d")
+            return val.strftime("%Y-%m-%d")
+        except Exception:
+            return date.today().strftime("%Y-%m-%d")
+    s = str(val).strip()
+    for fmt in ("%d.%m.%Y", "%d.%m.%Y %H:%M:%S", "%Y-%m-%d", "%Y-%m-%dT%H:%M:%S", "%d/%m/%Y"):
+        try:
+            return datetime.strptime(s[:19], fmt).strftime("%Y-%m-%d")
+        except Exception:
+            pass
+    parsed = pd.to_datetime(s, dayfirst=True, errors="coerce")
+    if pd.isna(parsed):
+        return date.today().strftime("%Y-%m-%d")
+    return parsed.strftime("%Y-%m-%d")
+
+
+def parse_1c_smart_excel(file_bytes: bytes, report_hint: str = "auto") -> dict:
+    """
+    1C:Buxgalteriya 8.3, 1C:UT va 1UZ dan chiqarilgan tayyor (xom) Excel hisobotlarini
+    shapkalari va 'Итого' qatorlaridan tozalab avtomatik o'qiydi.
+    """
+    xls = pd.ExcelFile(io.BytesIO(file_bytes))
+    res = {"tx": pd.DataFrame(), "debts": pd.DataFrame(), "inv": pd.DataFrame(), "messages": []}
+
+    tx_frames, debt_frames, inv_frames = [], [], []
+
+    for sheet_name in xls.sheet_names:
+        raw = pd.read_excel(xls, sheet_name=sheet_name, header=None)
+        if raw.empty:
+            continue
+
+        hdr_idx = _detect_1c_header_row(raw)
+        header_vals = raw.iloc[hdr_idx].tolist()
+        col_names = []
+        seen = {}
+        for i, h in enumerate(header_vals):
+            base = _clean_text(h, f"Ustun_{i+1}")
+            if base in seen:
+                seen[base] += 1
+                base = f"{base}_{seen[base]}"
+            else:
+                seen[base] = 1
+            col_names.append(base)
+
+        df = raw.iloc[hdr_idx + 1:].copy()
+        df.columns = col_names
+        df = df.dropna(how="all")
+        if df.empty:
+            continue
+
+        sl = sheet_name.lower()
+        cols_joined = " | ".join(str(c).lower() for c in df.columns)
+
+        kind = report_hint
+        if kind == "auto":
+            if any(k in sl for k in ("взаиморасчет", "осв", "задолж", "контраг", "qarz", "debt", "60", "62", "40")) or (
+                any(k in cols_joined for k in ("контрагент", "покупатель", "поставщик", "hamkor"))
+                and any(k in cols_joined for k in ("дебет", "кредит", "задолж", "сальдо", "сумма", "summa"))
+            ):
+                kind = "debts"
+            elif any(k in sl for k in ("остат", "склад", "ведомость по товарам", "ombor", "inv")) or (
+                any(k in cols_joined for k in ("конечный остаток", "в наличии", "qoldiq", "стоимость остатка"))
+                and "выручка" not in cols_joined
+            ):
+                kind = "inv"
+            else:
+                kind = "sales"
+
+        # --- A. SAVDO / ВАЛОВАЯ ПРИБЫЛЬ ---
+        if kind == "sales":
+            c_date = _find_col(df, ["дата", "период", "sana", "date"])
+            c_cat = _find_col(df, ["подразделение", "группа", "категория", "склад", "bo'lim", "guruh", "category"])
+            c_item = _find_col(df, ["номенклатура", "товар", "наименование", "услуга", "mahsulot nomi", "mahsulot", "item_name", "nomi"])
+            c_qty = _find_col(df, ["количество", "кол-во", "miqdor", "soni", "qty"])
+            c_rev = _find_col(df, ["выручка", "сумма продажи", "продажа", "сумма с ндс", "сумма", "оборот", "tushum", "savdo", "revenue"])
+            c_cogs = _find_col(df, ["себестоимость", "стоимость закупки", "закупка", "tannarx", "cogs"])
+            c_opex = _find_col(df, ["доп. расходы", "доп расходы", "расходы", "затраты", "boshqa xarajat", "xarajat", "opex"])
+
+            if not (c_item or c_rev):
+                continue
+
+            rows = []
+            for _, r in df.iterrows():
+                item_v = _clean_text(r[c_item], "") if c_item else ""
+                first_cell = _clean_text(r.iloc[0], "")
+                if _is_summary_row(item_v) or _is_summary_row(first_cell):
+                    continue
+                rev_v = _clean_num(r[c_rev], 0.0) if c_rev else 0.0
+                cogs_v = _clean_num(r[c_cogs], 0.0) if c_cogs else 0.0
+                opex_v = _clean_num(r[c_opex], 0.0) if c_opex else 0.0
+                if (not item_v and rev_v == 0 and cogs_v == 0) or (rev_v == 0 and cogs_v == 0 and opex_v == 0):
+                    continue
+                rows.append({
+                    "tx_date": _clean_1c_date(r[c_date]) if c_date else date.today().strftime("%Y-%m-%d"),
+                    "category": _clean_text(r[c_cat], "1C Savdo") if c_cat else "1C Savdo",
+                    "item_name": item_v or "Nomsiz mahsulot",
+                    "qty": max(_clean_num(r[c_qty], 1.0), 0.0) if c_qty else 1.0,
+                    "revenue": rev_v,
+                    "cogs": cogs_v,
+                    "opex": opex_v,
+                })
+            if rows:
+                tx_frames.append(pd.DataFrame(rows))
+                res["messages"].append(f"'{sheet_name}' (Savdo): {len(rows)} ta qator aniqlandi.")
+
+        # --- B. QARZLAR / ВЗАИМОРАСЧЕТЫ / ОСВ ---
+        elif kind == "debts":
+            c_cp = _find_col(df, ["контрагент", "покупатель", "поставщик", "клиент", "hamkor", "mijoz", "counterparty", "наименование"])
+            c_deb = _find_col(df, ["конечное сальдо дебет", "сальдо дебет", "дебет", "долг клиента", "нам должны", "дебитор"])
+            c_cred = _find_col(df, ["конечное сальдо кредит", "сальдо кредит", "кредит", "наш долг", "мы должны", "кредитор"])
+            c_amt = _find_col(df, ["задолженность", "конечный остаток", "остаток", "сумма", "summa", "amount"])
+            c_type = _find_col(df, ["вид задолженности", "qarz turi", "тип", "turi"])
+            c_due = _find_col(df, ["срок оплаты", "дата оплаты", "muddat", "срок", "due", "дата"])
+            c_st = _find_col(df, ["статус", "состояние", "holat", "status"])
+
+            if not c_cp:
+                continue
+
+            d_rows = []
+            for _, r in df.iterrows():
+                cp_v = _clean_text(r[c_cp], "")
+                if not cp_v or _is_summary_row(cp_v) or _is_summary_row(_clean_text(r.iloc[0], "")):
+                    continue
+                due_s = _clean_1c_date(r[c_due]) if c_due else (date.today() + timedelta(days=10)).strftime("%Y-%m-%d")
+
+                if c_deb or c_cred:
+                    deb_v = abs(_clean_num(r[c_deb], 0.0)) if c_deb else 0.0
+                    cred_v = abs(_clean_num(r[c_cred], 0.0)) if c_cred else 0.0
+                    if deb_v > 0:
+                        d_rows.append({
+                            "counterparty": cp_v,
+                            "debt_type": "Bizga qarzdor",
+                            "amount": deb_v,
+                            "due_date": due_s,
+                            "status": _normalize_debt_status(r[c_st] if c_st else "", due_s),
+                        })
+                    if cred_v > 0:
+                        d_rows.append({
+                            "counterparty": cp_v,
+                            "debt_type": "Bizning qarzimiz",
+                            "amount": cred_v,
+                            "due_date": due_s,
+                            "status": _normalize_debt_status(r[c_st] if c_st else "", due_s),
+                        })
+                elif c_amt:
+                    raw_amt = _clean_num(r[c_amt], 0.0)
+                    if abs(raw_amt) == 0:
+                        continue
+                    dtype = _normalize_debt_type(r[c_type]) if c_type else ("Bizga qarzdor" if raw_amt >= 0 else "Bizning qarzimiz")
+                    d_rows.append({
+                        "counterparty": cp_v,
+                        "debt_type": dtype,
+                        "amount": abs(raw_amt),
+                        "due_date": due_s,
+                        "status": _normalize_debt_status(r[c_st] if c_st else "", due_s),
+                    })
+            if d_rows:
+                debt_frames.append(pd.DataFrame(d_rows))
+                res["messages"].append(f"'{sheet_name}' (Qarzlar): {len(d_rows)} ta kontragent aniqlandi.")
+
+        # --- C. OMBOR / ОСТАТКИ ТОВАРОВ ---
+        elif kind == "inv":
+            c_item = _find_col(df, ["номенклатура", "товар", "наименование", "mahsulot", "item_name", "nomi"])
+            c_cat = _find_col(df, ["склад", "группа", "категория", "bo'lim", "guruh", "category"])
+            c_qty = _find_col(df, ["конечный остаток", "в наличии", "остаток", "количество", "кол-во", "qoldiq", "qty"])
+            c_unit = _find_col(df, ["цена", "учетная цена", "себестоимость ед", "birlik tannarxi", "tannarx", "unit_cost"])
+            c_tot = _find_col(df, ["стоимость остатка", "стоимость", "сумма остатка", "сумма", "qiymat"])
+            c_last = _find_col(df, ["последняя продажа", "oxirgi", "дата", "last_sale"])
+
+            if not c_item:
+                continue
+
+            i_rows = []
+            for _, r in df.iterrows():
+                item_v = _clean_text(r[c_item], "")
+                if not item_v or _is_summary_row(item_v) or _is_summary_row(_clean_text(r.iloc[0], "")):
+                    continue
+                qty_v = _clean_num(r[c_qty], 0.0) if c_qty else 0.0
+                if qty_v <= 0:
+                    continue
+                unit_v = _clean_num(r[c_unit], 0.0) if c_unit else 0.0
+                if unit_v == 0 and c_tot:
+                    tot_v = _clean_num(r[c_tot], 0.0)
+                    unit_v = (tot_v / qty_v) if qty_v > 0 else 0.0
+                i_rows.append({
+                    "item_name": item_v,
+                    "category": _clean_text(r[c_cat], "1C Ombor") if c_cat else "1C Ombor",
+                    "qty": qty_v,
+                    "unit_cost": unit_v,
+                    "last_sale_date": _clean_1c_date(r[c_last]) if c_last else date.today().strftime("%Y-%m-%d"),
+                })
+            if i_rows:
+                inv_frames.append(pd.DataFrame(i_rows))
+                res["messages"].append(f"'{sheet_name}' (Ombor): {len(i_rows)} ta tovar aniqlandi.")
+
+    if tx_frames:
+        res["tx"] = pd.concat(tx_frames, ignore_index=True)
+    if debt_frames:
+        res["debts"] = pd.concat(debt_frames, ignore_index=True)
+    if inv_frames:
+        res["inv"] = pd.concat(inv_frames, ignore_index=True)
+    return res
+
+
+def _normalize_odata_base(odata_url: str) -> str:
+    u = str(odata_url or "").strip().rstrip("/")
+    if not u:
+        return ""
+    if not u.startswith(("http://", "https://")):
+        u = "https://" + u
+    if "standard.odata" not in u.lower():
+        u = u + "/odata/standard.odata"
+    return u
+
+
+def _odata_get_json(full_url: str, user: str, password: str, timeout: int = 12) -> dict:
+    req = urllib.request.Request(full_url)
+    req.add_header("Accept", "application/json")
+    if user or password:
+        token = base64.b64encode(f"{user}:{password}".encode("utf-8")).decode("ascii")
+        req.add_header("Authorization", f"Basic {token}")
+
+    ssl_ctx = ssl.create_default_context()
+    ssl_ctx.check_hostname = False
+    ssl_ctx.verify_mode = ssl.CERT_NONE
+
+    try:
+        with urllib.request.urlopen(req, timeout=timeout, context=ssl_ctx) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            return json.loads(raw)
+    except urllib.error.HTTPError as e:
+        if e.code == 401:
+            raise RuntimeError("1C login yoki paroli noto'g'ri (HTTP 401).")
+        if e.code == 404:
+            raise RuntimeError("1C OData manzili yoki jadval nomi topilmadi (HTTP 404).")
+        raise RuntimeError(f"1C server xatoligi (HTTP {e.code}): {e.reason}")
+    except urllib.error.URLError as e:
+        raise RuntimeError(f"1C serveriga ulanib bo'lmadi: {e.reason}. Server internetga ochiq ekanini tekshiring.")
+
+
+def test_1c_odata_connection(odata_url: str, user: str, password: str) -> tuple:
+    base = _normalize_odata_base(odata_url)
+    if not base:
+        return False, "1C OData manzilini kiriting.", []
+    try:
+        data = _odata_get_json(f"{base}/?$format=json", user, password, timeout=10)
+        entities = [item.get("name", "") for item in data.get("value", []) if isinstance(item, dict) and item.get("name")]
+        return True, f"1C serveriga muvaffaqiyatli ulandi! ({len(entities)} ta obyekt topildi)", entities
+    except Exception as exc:
+        return False, str(exc), []
+
+
+def _parse_odata_sales_payload(items: list, catalog_names: dict = None) -> pd.DataFrame:
+    """1C OData (Document_РеализацияТоваровУслуг yoki AccumulationRegister) JSON javobini savdo jadvaliga o'giradi."""
+    catalog_names = catalog_names or {}
+    rows = []
+    for rec in items or []:
+        if not isinstance(rec, dict) or rec.get("DeletionMark") is True:
+            continue
+        dt_val = rec.get("Date") or rec.get("Period") or rec.get("Дата") or rec.get("Период")
+        tx_date = _clean_1c_date(dt_val)
+        cat_name = _clean_text(rec.get("Склад") or rec.get("Подразделение") or "1C OData", "1C OData")
+
+        goods = rec.get("Товары") or rec.get("Услуги")
+        if isinstance(goods, list) and goods:
+            for g in goods:
+                if not isinstance(g, dict):
+                    continue
+                n_key = g.get("Номенклатура_Key") or ""
+                item_name = _clean_text(
+                    g.get("Номенклатура") or catalog_names.get(n_key) or g.get("Содержание"),
+                    f"1C Tovar ({str(n_key)[:6]})" if n_key else "1C Mahsulot",
+                )
+                qty = max(_clean_num(g.get("Количество"), 1.0), 0.0)
+                rev = _clean_num(g.get("Сумма") or g.get("СуммаСНДС") or g.get("Выручка"), 0.0)
+                cogs = _clean_num(g.get("Себестоимость") or g.get("Стоимость"), 0.0)
+                if rev == 0 and cogs == 0:
+                    continue
+                rows.append({
+                    "tx_date": tx_date,
+                    "category": cat_name,
+                    "item_name": item_name,
+                    "qty": qty,
+                    "revenue": rev,
+                    "cogs": cogs,
+                    "opex": _clean_num(g.get("ДопРасходы"), 0.0),
+                })
+        else:
+            n_key = rec.get("Номенклатура_Key") or ""
+            item_name = _clean_text(
+                rec.get("Номенклатура") or catalog_names.get(n_key) or rec.get("Number") or rec.get("Номер"),
+                "1C Savdo hujjati",
+            )
+            qty = max(_clean_num(rec.get("Количество") or rec.get("КоличествоTurnover"), 1.0), 0.0)
+            rev = _clean_num(
+                rec.get("СуммаДокумента") or rec.get("СуммаВыручки") or rec.get("Выручка") or rec.get("Сумма") or rec.get("СтоимостьTurnover"),
+                0.0,
+            )
+            cogs = _clean_num(
+                rec.get("Себестоимость") or rec.get("СтоимостьЗакупки") or rec.get("СебестоимостьTurnover"),
+                0.0,
+            )
+            opex = _clean_num(rec.get("ДопРасходы") or rec.get("Расходы"), 0.0)
+            if rev == 0 and cogs == 0:
+                continue
+            rows.append({
+                "tx_date": tx_date,
+                "category": cat_name,
+                "item_name": item_name,
+                "qty": qty,
+                "revenue": rev,
+                "cogs": cogs,
+                "opex": opex,
+            })
+    return pd.DataFrame(rows)
+
+
+def _parse_odata_debts_payload(items: list, partner_names: dict = None) -> pd.DataFrame:
+    partner_names = partner_names or {}
+    rows = []
+    due_default = (date.today() + timedelta(days=10)).strftime("%Y-%m-%d")
+    for rec in items or []:
+        if not isinstance(rec, dict):
+            continue
+        p_key = rec.get("Контрагент_Key") or rec.get("Партнер_Key") or ""
+        cp = _clean_text(
+            rec.get("Контрагент") or rec.get("Партнер") or partner_names.get(p_key),
+            f"Kontragent ({str(p_key)[:6]})" if p_key else "1C Hamkor",
+        )
+        amt = _clean_num(
+            rec.get("СуммаВзаиморасчетовBalance")
+            or rec.get("СуммаBalance")
+            or rec.get("СуммаКонечныйОстаток")
+            or rec.get("Задолженность")
+            or rec.get("Сумма"),
+            0.0,
+        )
+        if abs(amt) < 0.01:
+            continue
+        dtype = "Bizga qarzdor" if amt >= 0 else "Bizning qarzimiz"
+        due_s = _clean_1c_date(rec.get("ДатаПлатежа") or rec.get("СрокОплаты")) if (rec.get("ДатаПлатежа") or rec.get("СрокОплаты")) else due_default
+        rows.append({
+            "counterparty": cp,
+            "debt_type": dtype,
+            "amount": abs(amt),
+            "due_date": due_s,
+            "status": _normalize_debt_status("", due_s),
+        })
+    return pd.DataFrame(rows)
+
+
+def _parse_odata_inv_payload(items: list, catalog_names: dict = None) -> pd.DataFrame:
+    catalog_names = catalog_names or {}
+    rows = []
+    today_s = date.today().strftime("%Y-%m-%d")
+    for rec in items or []:
+        if not isinstance(rec, dict):
+            continue
+        n_key = rec.get("Номенклатура_Key") or ""
+        item_name = _clean_text(
+            rec.get("Номенклатура") or catalog_names.get(n_key),
+            f"1C Tovar ({str(n_key)[:6]})" if n_key else "1C Tovar",
+        )
+        qty = _clean_num(
+            rec.get("ВНаличииBalance") or rec.get("КоличествоBalance") or rec.get("Остаток") or rec.get("Количество"),
+            0.0,
+        )
+        if qty <= 0:
+            continue
+        tot_val = _clean_num(rec.get("СтоимостьBalance") or rec.get("СуммаBalance") or rec.get("Стоимость"), 0.0)
+        unit_cost = _clean_num(rec.get("Цена"), 0.0)
+        if unit_cost == 0 and tot_val > 0:
+            unit_cost = tot_val / qty
+        rows.append({
+            "item_name": item_name,
+            "category": _clean_text(rec.get("Склад") or "1C Ombor", "1C Ombor"),
+            "qty": qty,
+            "unit_cost": unit_cost,
+            "last_sale_date": today_s,
+        })
+    return pd.DataFrame(rows)
+
+
+def _fetch_odata_catalog_map(base: str, catalog_entity: str, user: str, password: str) -> dict:
+    try:
+        url = f"{base}/{quote(catalog_entity)}?$format=json&$select=Ref_Key,Description&$top=1000"
+        data = _odata_get_json(url, user, password, timeout=8)
+        return {
+            r.get("Ref_Key"): r.get("Description")
+            for r in data.get("value", [])
+            if isinstance(r, dict) and r.get("Ref_Key") and r.get("Description")
+        }
+    except Exception:
+        return {}
+
+
+def sync_from_1c_odata(
+    odata_url: str,
+    user: str,
+    password: str,
+    sales_entity: str,
+    inv_entity: str,
+    debts_entity: str,
+    days_back: int = 30,
+) -> dict:
+    """1C OData serveridan savdo, qarzlar va ombor qoldiqlarini jonli ravishda tortib oladi."""
+    base = _normalize_odata_base(odata_url)
+    out = {"tx": pd.DataFrame(), "debts": pd.DataFrame(), "inv": pd.DataFrame(), "messages": [], "errors": []}
+    if not base:
+        out["errors"].append("1C OData manzili kiritilmagan.")
+        return out
+
+    catalog_names = _fetch_odata_catalog_map(base, "Catalog_Номенклатура", user, password)
+    partner_names = _fetch_odata_catalog_map(base, "Catalog_Контрагенты", user, password)
+
+    since_iso = (date.today() - timedelta(days=int(days_back))).strftime("%Y-%m-%dT00:00:00")
+
+    if sales_entity:
+        try:
+            q_filter = f"&$filter=Date ge datetime'{since_iso}'" if sales_entity.startswith("Document_") else ""
+            url = f"{base}/{quote(sales_entity)}?$format=json&$top=500{q_filter}"
+            data = _odata_get_json(url, user, password, timeout=15)
+            tx_df = _parse_odata_sales_payload(data.get("value", []), catalog_names)
+            out["tx"] = tx_df
+            out["messages"].append(f"Savdo ({sales_entity}): {len(tx_df)} ta qator olindi.")
+        except Exception as exc:
+            out["errors"].append(f"Savdo yuklashda xato: {exc}")
+
+    if debts_entity:
+        try:
+            url = f"{base}/{quote(debts_entity)}?$format=json&$top=500"
+            data = _odata_get_json(url, user, password, timeout=15)
+            d_df = _parse_odata_debts_payload(data.get("value", []), partner_names)
+            out["debts"] = d_df
+            out["messages"].append(f"Qarzlar ({debts_entity}): {len(d_df)} ta qator olindi.")
+        except Exception as exc:
+            out["errors"].append(f"Qarzlar yuklashda xato: {exc}")
+
+    if inv_entity:
+        try:
+            url = f"{base}/{quote(inv_entity)}?$format=json&$top=500"
+            data = _odata_get_json(url, user, password, timeout=15)
+            i_df = _parse_odata_inv_payload(data.get("value", []), catalog_names)
+            out["inv"] = i_df
+            out["messages"].append(f"Ombor ({inv_entity}): {len(i_df)} ta qator olindi.")
+        except Exception as exc:
+            out["errors"].append(f"Ombor yuklashda xato: {exc}")
+
+    return out
+
+
+def build_local_1c_bridge_script(company_id: int, company_name: str) -> str:
+    """Ofisdagi lokal 1C dan (internetga ochmasdan) Supabase bazasiga avto-yuklovchi tayyor Python ko'prik skripti."""
+    safe_name = str(company_name).replace('"', "'")
+    lines = [
+        "# Biznes Yordamchi — Lokal 1C -> Supabase Avtomatik Ko'prik Skripti",
+        f"# Korxona: {safe_name} (ID: {int(company_id)})",
+        "#",
+        "# O'rnatish (ofis kompyuterida 1 marta):  pip install pg8000 pandas openpyxl",
+        "# Ishga tushirish:                        python sync_1c_bridge.py",
+        "",
+        "import glob",
+        "import os",
+        "import ssl",
+        "from datetime import date, datetime",
+        "from urllib.parse import unquote, urlparse",
+        "",
+        "import pandas as pd",
+        "import pg8000.dbapi as pg_dbapi",
+        "",
+        "# ============== SOZLAMALAR (O'ZINGIZNIKINI KIRITING) ==============",
+        f"COMPANY_ID = {int(company_id)}",
+        'SUPABASE_URL = "postgresql://postgres.LOYIHA_ID:PAROL@aws-0-REGION.pooler.supabase.com:5432/postgres"',
+        'EXPORT_FOLDER = r"C:\\1C_Export"',
+        "# ===================================================================",
+        "",
+        "",
+        "def connect_supabase(db_url: str):",
+        '    parsed = urlparse(db_url.replace("postgres://", "postgresql://", 1))',
+        "    ssl_ctx = ssl.create_default_context()",
+        "    ssl_ctx.check_hostname = False",
+        "    ssl_ctx.verify_mode = ssl.CERT_NONE",
+        "    return pg_dbapi.connect(",
+        "        user=unquote(parsed.username),",
+        '        password=unquote(parsed.password or ""),',
+        "        host=parsed.hostname,",
+        "        port=int(parsed.port or 5432),",
+        '        database=(parsed.path or "/postgres").lstrip("/") or "postgres",',
+        "        ssl_context=ssl_ctx,",
+        "        timeout=15,",
+        "    )",
+        "",
+        "",
+        "def find_header_row(raw_df: pd.DataFrame) -> int:",
+        '    keys = ("номенклатура", "товар", "выручка", "себестоимость", "количество", "mahsulot", "tushum", "tannarx")',
+        "    best_idx, best_score = 0, -1",
+        "    for idx in range(min(len(raw_df), 25)):",
+        "        vals = [str(v).strip().lower() for v in raw_df.iloc[idx].tolist() if pd.notna(v)]",
+        "        score = sum(1 for cell in vals if any(k in cell for k in keys))",
+        "        if score > best_score:",
+        "            best_idx, best_score = idx, score",
+        "    return best_idx if best_score >= 2 else 0",
+        "",
+        "",
+        "def sync_excel_folder():",
+        '    files = sorted(glob.glob(os.path.join(EXPORT_FOLDER, "*.xlsx")), key=os.path.getmtime, reverse=True)',
+        "    if not files:",
+        '        print(f"Papkada .xlsx fayl topilmadi: {EXPORT_FOLDER}")',
+        "        return",
+        "",
+        "    latest_file = files[0]",
+        '    print(f"O\'qilmoqda: {latest_file}")',
+        "    raw = pd.read_excel(latest_file, header=None)",
+        "    hdr = find_header_row(raw)",
+        "    df = raw.iloc[hdr + 1:].copy()",
+        "    df.columns = [str(c).strip() for c in raw.iloc[hdr].tolist()]",
+        '    df = df.dropna(how="all")',
+        "    cols = {str(c).lower().strip(): c for c in df.columns}",
+        "",
+        "    def pick(keys):",
+        "        for k in keys:",
+        "            for cl, orig in cols.items():",
+        "                if k in cl:",
+        "                    return orig",
+        "        return None",
+        "",
+        '    c_item = pick(["номенклатура", "товар", "mahsulot", "nomi"])',
+        '    c_rev = pick(["выручка", "сумма продажи", "tushum", "savdo", "сумма"])',
+        '    c_cogs = pick(["себестоимость", "tannarx"])',
+        '    c_opex = pick(["доп. расходы", "расходы", "xarajat"])',
+        '    c_qty = pick(["количество", "кол-во", "miqdor"])',
+        '    c_date = pick(["дата", "sana"])',
+        "",
+        "    if not c_item or not c_rev:",
+        '        print("Xato: Faylda mahsulot va tushum ustunlari topilmadi.")',
+        "        return",
+        "",
+        "    rows = []",
+        '    today_s = date.today().strftime("%Y-%m-%d")',
+        "    for _, r in df.iterrows():",
+        '        name = str(r[c_item]).strip() if pd.notna(r[c_item]) else ""',
+        '        if not name or name.lower().startswith(("итого", "всего", "jami", "total")):',
+        "            continue",
+        '        rev = float(pd.to_numeric(r[c_rev], errors="coerce") or 0)',
+        '        cogs = float(pd.to_numeric(r[c_cogs], errors="coerce") or 0) if c_cogs else 0.0',
+        '        opex = float(pd.to_numeric(r[c_opex], errors="coerce") or 0) if c_opex else 0.0',
+        '        qty = float(pd.to_numeric(r[c_qty], errors="coerce") or 1) if c_qty else 1.0',
+        "        dt_s = str(r[c_date])[:10] if (c_date and pd.notna(r[c_date])) else today_s",
+        "        if rev == 0 and cogs == 0:",
+        "            continue",
+        '        rows.append((COMPANY_ID, dt_s, "1C Avto", name, qty, rev, cogs, opex))',
+        "",
+        "    if not rows:",
+        '        print("Yuklash uchun yaroqli qatorlar topilmadi.")',
+        "        return",
+        "",
+        "    conn = connect_supabase(SUPABASE_URL)",
+        "    try:",
+        "        cur = conn.cursor()",
+        '        cur.execute("DELETE FROM transactions WHERE company_id = %s", (COMPANY_ID,))',
+        "        cur.executemany(",
+        '            "INSERT INTO transactions (company_id, tx_date, category, item_name, qty, revenue, cogs, opex) "',
+        '            "VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",',
+        "            rows,",
+        "        )",
+        "        cur.execute(",
+        '            "INSERT INTO onec_settings (company_id, last_sync_at, last_sync_status) VALUES (%s, %s, %s) "',
+        '            "ON CONFLICT(company_id) DO UPDATE SET last_sync_at=excluded.last_sync_at, last_sync_status=excluded.last_sync_status",',
+        '            (COMPANY_ID, datetime.now().strftime("%Y-%m-%d %H:%M"), f"Lokal ko\'prik: {len(rows)} ta savdo yuklandi"),',
+        "        )",
+        "        conn.commit()",
+        '        print(f"TAYYOR! {len(rows)} ta savdo qatori Supabase bulutli bazasiga yuklandi.")',
+        "    finally:",
+        "        conn.close()",
+        "",
+        "",
+        'if __name__ == "__main__":',
+        '    if "LOYIHA_ID" in SUPABASE_URL:',
+        '        print("DIQQAT: Avval skript ichidagi SUPABASE_URL qatoriga o\'z bazangiz havolasini yozing!")',
+        "    else:",
+        "        sync_excel_folder()",
+    ]
+    return "\n".join(lines) + "\n"
 
 # =========================================================
 # 5. YAGONA TAHLIL DVIGATELI (100% O'ZBEKCHA VA TUSHUNARLI)
@@ -2044,6 +2857,7 @@ def main():
                 "📊 Savdo va Mahsulotlar",
                 "💰 Pul, Qarz va Ombor",
                 "🩺 Muammolar, Reja va Hisobot",
+                "🔌 1C Integratsiya",
             ],
             label_visibility="collapsed",
         )
@@ -2613,6 +3427,261 @@ def main():
                     mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                     use_container_width=True,
                 )
+
+
+    # =====================================================
+    # 6-BO'LIM: 1C INTEGRATSIYA (SMART IMPORT + ODATA + KO'PRIK)
+    # =====================================================
+    elif menu == "🔌 1C Integratsiya":
+        onec_cfg = load_onec_settings(company["id"])
+
+        if onec_cfg.get("last_sync_at"):
+            st.success(f"Oxirgi 1C sinxronizatsiya: **{onec_cfg['last_sync_at']}** — {onec_cfg.get('last_sync_status', '')}")
+
+        tab_1c_file, tab_1c_odata, tab_1c_bridge = st.tabs([
+            "📄 1C Hisobotini Yuklash (Eng oson)",
+            "🌐 Jonli 1C OData Ulanish",
+            "💻 Lokal 1C uchun Avto-Ko'prik",
+        ])
+
+        # --- TAB 1: 1C SMART EXCEL IMPORT ---
+        with tab_1c_file:
+            st.markdown(
+                """
+                <div class="hint-box">
+                    <b>1C:Buxgalteriya 8.3, 1C:UT va 1UZ uchun tayyor aqlli yuklash:</b>
+                    1C dan chiqarilgan hisobotni (<i>Валовая прибыль, Продажи, Взаиморасчеты / ОСВ, Остатки товаров</i>)
+                    tahrirlamasdan to'g'ridan-to'g'ri yuklang. Tizim tepasidagi 1C shapkasini, ruscha/o'zbekcha ustunlarni,
+                    Debet/Kredit ustunlarini va pastdagi <i>Итого</i> qatorlarini o'zi ajratib tozalaydi.
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+
+            sc1, sc2 = st.columns([1.2, 1])
+            sc1.download_button(
+                "⬇️ 1C formatidagi namuna hisobotni yuklab olish (.xlsx)",
+                data=build_1c_sample_excel(),
+                file_name="1C_namuna_hisobot.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                use_container_width=True,
+                help="1C da qanday ko'rinishda chiqishini ko'rish va darhol sinab ko'rish uchun tayyor 3 varaqli fayl",
+            )
+            report_hint_lbl = sc2.selectbox(
+                "Hisobot turi",
+                [
+                    "Avtomatik aniqlash (tavsiya etiladi)",
+                    "Faqat Savdo (Валовая прибыль / Продажи)",
+                    "Faqat Qarzlar (Взаиморасчеты / ОСВ)",
+                    "Faqat Ombor (Остатки товаров)",
+                ],
+                label_visibility="collapsed",
+            )
+            hint_map = {
+                "Avtomatik aniqlash (tavsiya etiladi)": "auto",
+                "Faqat Savdo (Валовая прибыль / Продажи)": "sales",
+                "Faqat Qarzlar (Взаиморасчеты / ОСВ)": "debts",
+                "Faqat Ombor (Остатки товаров)": "inv",
+            }
+
+            onec_file = st.file_uploader("1C dan chiqarilgan Excel faylini (.xlsx) yuklang:", type=["xlsx", "xls"], key="onec_uploader")
+            onec_mode = st.radio(
+                "Savdo ma'lumotlari qanday saqlansin?",
+                ["Eskisini yangisiga almashtirish", "Eskisining ustiga qo'shish (faqat savdo)"],
+                horizontal=True,
+                key="onec_import_mode",
+            )
+
+            if onec_file is not None:
+                try:
+                    parsed_1c = parse_1c_smart_excel(onec_file.getvalue(), report_hint=hint_map[report_hint_lbl])
+                    if not parsed_1c["messages"]:
+                        st.warning(
+                            "Fayl ichidan 1C savdo, qarz yoki ombor ustunlari topilmadi. "
+                            "Yuqoridagi '1C formatidagi namuna hisobot'ni ochib ustun nomlarini solishtiring."
+                        )
+                    else:
+                        st.info("Aniqlangan ma'lumotlar: " + " | ".join(parsed_1c["messages"]))
+
+                        p_cols = st.columns(3)
+                        p_cols[0].metric("Topilgan savdo qatorlari", f"{len(parsed_1c['tx'])} ta")
+                        p_cols[1].metric("Topilgan qarz qatorlari", f"{len(parsed_1c['debts'])} ta")
+                        p_cols[2].metric("Topilgan ombor tovarlari", f"{len(parsed_1c['inv'])} ta")
+
+                        with st.expander("👀 Saqlashdan oldin o'qilgan ma'lumotlarni ko'rish"):
+                            if not parsed_1c["tx"].empty:
+                                st.markdown("**Savdo (birinchi 10 qator):**")
+                                st.dataframe(parsed_1c["tx"].head(10), use_container_width=True, hide_index=True)
+                            if not parsed_1c["debts"].empty:
+                                st.markdown("**Qarzlar:**")
+                                st.dataframe(parsed_1c["debts"].head(10), use_container_width=True, hide_index=True)
+                            if not parsed_1c["inv"].empty:
+                                st.markdown("**Ombor:**")
+                                st.dataframe(parsed_1c["inv"].head(10), use_container_width=True, hide_index=True)
+
+                        if st.button("📥 1C ma'lumotlarini bazaga saqlash", type="primary", use_container_width=True):
+                            if not parsed_1c["tx"].empty:
+                                if onec_mode.startswith("Eskisini"):
+                                    replace_transactions(company["id"], parsed_1c["tx"])
+                                else:
+                                    append_transactions(company["id"], parsed_1c["tx"])
+                            if not parsed_1c["debts"].empty:
+                                replace_debts(company["id"], parsed_1c["debts"])
+                            if not parsed_1c["inv"].empty:
+                                replace_inventory(company["id"], parsed_1c["inv"])
+
+                            onec_cfg["last_sync_at"] = datetime.now().strftime("%Y-%m-%d %H:%M")
+                            onec_cfg["last_sync_status"] = "1C Excel: " + "; ".join(parsed_1c["messages"])
+                            save_onec_settings(company["id"], onec_cfg)
+                            st.success("1C ma'lumotlari saqlandi! Endi 'Bosh sahifa' va tahlil bo'limlarini ko'rishingiz mumkin.")
+                            st.rerun()
+                except ImportError:
+                    st.error("Eski .xls formati o'qilmadi. Iltimos, faylni Excel'da .xlsx formatida qayta saqlab yuklang.")
+                except Exception as exc:
+                    st.error(f"1C faylini o'qishda xatolik: {exc}")
+
+        # --- TAB 2: JONLI 1C ODATA API ---
+        with tab_1c_odata:
+            st.markdown(
+                """
+                <div class="hint-box">
+                    <b>Jonli OData ulanish (1C:Fresh yoki veb-serverga chiqarilgan 1C 8.3 uchun):</b>
+                    1C bazangizda OData interfeysi yoqilgan bo'lsa, quyida server manzili, login va parolni saqlang —
+                    keyin har safar 1 tugma bilan savdo, qarz va omborni avtomatik tortib olasiz.
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+
+            preset_names = list(ONEC_PRESETS.keys())
+            cur_preset = onec_cfg.get("config_type", preset_names[0])
+            if cur_preset not in preset_names:
+                cur_preset = preset_names[0]
+
+            selected_preset = st.selectbox("1C konfiguratsiyasi", preset_names, index=preset_names.index(cur_preset))
+            preset_vals = ONEC_PRESETS[selected_preset]
+
+            with st.form("onec_odata_form"):
+                o_url = st.text_input(
+                    "1C OData server manzili",
+                    value=onec_cfg.get("odata_url", ""),
+                    placeholder="Masalan: https://1c.korxonam.uz/buh/odata/standard.odata",
+                )
+                oc1, oc2 = st.columns(2)
+                o_user = oc1.text_input("1C Login (OData foydalanuvchisi)", value=onec_cfg.get("odata_user", ""), placeholder="Masalan: odata_user")
+                o_pass = oc2.text_input("1C Parol", value=onec_cfg.get("odata_pass", ""), type="password")
+
+                with st.expander("⚙️ OData jadval nomlari (ixtiyoriy — avtomatik to'ldirilgan)"):
+                    def_s = onec_cfg["sales_entity"] if selected_preset == cur_preset and onec_cfg.get("sales_entity") else preset_vals["sales_entity"]
+                    def_i = onec_cfg["inv_entity"] if selected_preset == cur_preset and onec_cfg.get("inv_entity") else preset_vals["inv_entity"]
+                    def_d = onec_cfg["debts_entity"] if selected_preset == cur_preset and onec_cfg.get("debts_entity") else preset_vals["debts_entity"]
+
+                    s_ent = st.text_input("Savdo obyekti (Document / Register)", value=def_s)
+                    d_ent = st.text_input("Qarzlar obyekti (Взаиморасчеты)", value=def_d)
+                    i_ent = st.text_input("Ombor obyekti (Остатки товаров)", value=def_i)
+
+                if st.form_submit_button("💾 1C ulanish sozlamalarini saqlash", type="primary"):
+                    onec_cfg.update({
+                        "config_type": selected_preset,
+                        "odata_url": o_url.strip(),
+                        "odata_user": o_user.strip(),
+                        "odata_pass": o_pass,
+                        "sales_entity": s_ent.strip(),
+                        "debts_entity": d_ent.strip(),
+                        "inv_entity": i_ent.strip(),
+                    })
+                    save_onec_settings(company["id"], onec_cfg)
+                    st.success("1C ulanish sozlamalari saqlandi!")
+                    st.rerun()
+
+            days_sync = st.slider("Necha kunlik savdo hujjatlarini tortib olish?", 7, 180, 30, 1)
+            btn_test, btn_sync = st.columns(2)
+
+            if btn_test.button("🔍 1C serverga ulanishni tekshirish", use_container_width=True):
+                if not onec_cfg.get("odata_url"):
+                    st.warning("Avval yuqorida 1C OData manzilini kiritib saqlang.")
+                else:
+                    with st.spinner("1C serveri tekshirilmoqda..."):
+                        ok_t, msg_t, ents = test_1c_odata_connection(
+                            onec_cfg["odata_url"], onec_cfg["odata_user"], onec_cfg["odata_pass"]
+                        )
+                    if ok_t:
+                        st.success(msg_t)
+                        if ents:
+                            with st.expander(f"1C bazasida topilgan obyektlar ({len(ents)} ta)"):
+                                st.write(", ".join(ents[:60]))
+                    else:
+                        st.error(msg_t)
+
+            if btn_sync.button("🔄 1C dan ma'lumotlarni hozir tortish", type="primary", use_container_width=True):
+                if not onec_cfg.get("odata_url"):
+                    st.warning("Avval yuqorida 1C OData manzilini kiritib saqlang.")
+                else:
+                    with st.spinner("1C bazasidan savdo, qarz va ombor tortilmoqda..."):
+                        sync_res = sync_from_1c_odata(
+                            onec_cfg["odata_url"],
+                            onec_cfg["odata_user"],
+                            onec_cfg["odata_pass"],
+                            onec_cfg["sales_entity"],
+                            onec_cfg["inv_entity"],
+                            onec_cfg["debts_entity"],
+                            days_back=days_sync,
+                        )
+                    if sync_res["errors"]:
+                        for err in sync_res["errors"]:
+                            st.error(err)
+                    saved_any = False
+                    if not sync_res["tx"].empty:
+                        replace_transactions(company["id"], sync_res["tx"])
+                        saved_any = True
+                    if not sync_res["debts"].empty:
+                        replace_debts(company["id"], sync_res["debts"])
+                        saved_any = True
+                    if not sync_res["inv"].empty:
+                        replace_inventory(company["id"], sync_res["inv"])
+                        saved_any = True
+
+                    if saved_any:
+                        onec_cfg["last_sync_at"] = datetime.now().strftime("%Y-%m-%d %H:%M")
+                        onec_cfg["last_sync_status"] = "OData: " + "; ".join(sync_res["messages"])
+                        save_onec_settings(company["id"], onec_cfg)
+                        st.success("Sinxronizatsiya yakunlandi! " + " ".join(sync_res["messages"]))
+                        st.rerun()
+                    elif not sync_res["errors"]:
+                        st.info("Ulanish muvaffaqiyatli, lekin tanlangan davrda yangi yozuvlar topilmadi.")
+
+        # --- TAB 3: LOKAL 1C UCHUN AVTO-KO'PRIK ---
+        with tab_1c_bridge:
+            st.markdown(
+                """
+                <div class="hint-box">
+                    <b>1C faqat ofis kompyuterida (internetsiz) tursa-chi?</b>
+                    Unda 1C bazangizni internetga ochish shart emas! Pastdagi tayyor <b>Avto-Ko'prik</b> skriptini
+                    ofis kompyuteriga yuklab qo'ysangiz, u <code>C:\\1C_Export</code> papkasiga saqlangan 1C fayllarini
+                    avtomatik ravishda to'g'ridan-to'g'ri sizning bulutli <b>Supabase</b> bazangizga uzatib turadi.
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+            st.markdown(
+                f"""
+                **Ushbu korxona uchun sozlash (3 qadam):**
+                1. Pastdagi **`sync_1c_bridge.py`** faylini yuklab oling (korxonangiz ID raqami `{company['id']}` ichiga avtomatik yozilgan).
+                2. Fayl ichidagi `SUPABASE_URL` qatoriga Streamlit Secrets'dagi bazangiz havolasini qo'ying.
+                3. Ofis kompyuterida 1 marta `pip install pg8000 pandas openpyxl` bajaring va Windows **Task Scheduler** orqali har kuni soat 19:00 da ishga tushadigan qilib qo'ying.
+                """
+            )
+            bridge_code = build_local_1c_bridge_script(company["id"], company["name"])
+            st.download_button(
+                "⬇️ Tayyor Lokal 1C Ko'prik skriptini yuklab olish (sync_1c_bridge.py)",
+                data=bridge_code.encode("utf-8"),
+                file_name=f"sync_1c_bridge_{company['id']}.py",
+                mime="text/x-python",
+                type="primary",
+                use_container_width=True,
+            )
+            with st.expander("👁️ Skript kodini ko'rish"):
+                st.code(bridge_code, language="python")
 
 
 if __name__ == "__main__":
