@@ -1,5 +1,8 @@
+import hashlib
+import hmac
 import io
 import re
+import secrets
 import sqlite3
 from datetime import date, datetime, timedelta
 
@@ -56,6 +59,46 @@ CUSTOM_CSS = """
     section[data-testid="stSidebar"] .stRadio label:hover {
         background-color: #EFF6FF;
         border-color: #93C5FD;
+    }
+    /* Kirish sahifasi sarlavhasi */
+    .auth-hero {
+        background: linear-gradient(135deg, #1E3A8A 0%, #2563EB 100%);
+        color: #FFFFFF;
+        padding: 28px 30px;
+        border-radius: 18px;
+        margin-bottom: 20px;
+        text-align: center;
+        box-shadow: 0 6px 20px rgba(30, 58, 138, 0.18);
+    }
+    .auth-hero h1 {
+        font-size: 1.85rem;
+        font-weight: 800;
+        margin: 0 0 8px 0;
+        color: #FFFFFF;
+    }
+    .auth-hero p {
+        font-size: 0.98rem;
+        margin: 0;
+        color: #E0E7FF;
+    }
+    /* Foydalanuvchi profili kartasi (Sidebar) */
+    .user-badge {
+        background: #EFF6FF;
+        border: 1px solid #BFDBFE;
+        border-radius: 12px;
+        padding: 12px 14px;
+        margin-bottom: 12px;
+    }
+    .user-badge-name {
+        font-size: 0.96rem;
+        font-weight: 700;
+        color: #1E3A8A;
+        margin: 0;
+    }
+    .user-badge-sub {
+        font-size: 0.80rem;
+        color: #475569;
+        margin: 2px 0 0 0;
     }
     /* Yuqori sarlavha kartasi */
     .hero-card {
@@ -163,7 +206,7 @@ CUSTOM_CSS = """
 st.markdown(CUSTOM_CSS, unsafe_allow_html=True)
 
 # =========================================================
-# 2. MA'LUMOTLAR BAZASI (SQLITE) VA SOHA ME'YORLARI
+# 2. MA'LUMOTLAR BAZASI (SQLITE), SOHA ME'YORLARI VA XAVFSIZLIK
 # =========================================================
 DB_PATH = "biznes_yordamchi.db"
 
@@ -200,21 +243,88 @@ def get_conn():
     return conn
 
 
+def hash_password(password: str, salt: str = None) -> str:
+    """Parolni xavfsiz PBKDF2-HMAC-SHA256 usulida shifrlash."""
+    if salt is None:
+        salt = secrets.token_hex(16)
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), 120_000)
+    return f"{salt}${dk.hex()}"
+
+
+def verify_password(password: str, stored_hash: str) -> bool:
+    try:
+        salt, expected_hex = stored_hash.split("$", 1)
+        dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), 120_000)
+        return hmac.compare_digest(dk.hex(), expected_hex)
+    except Exception:
+        return False
+
+
 def init_db():
     conn = get_conn()
     cur = conn.cursor()
+
+    # 1. Foydalanuvchilar jadvali
     cur.execute(
         """
-        CREATE TABLE IF NOT EXISTS companies (
+        CREATE TABLE IF NOT EXISTS users (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
-            name TEXT UNIQUE NOT NULL,
-            sector TEXT NOT NULL,
-            currency TEXT NOT NULL DEFAULT 'so''m',
-            cash_balance REAL NOT NULL DEFAULT 0,
+            username TEXT UNIQUE NOT NULL,
+            full_name TEXT NOT NULL,
+            password_hash TEXT NOT NULL,
+            is_guest INTEGER NOT NULL DEFAULT 0,
             created_at TEXT
         )
         """
     )
+
+    # 2. Korxonalar jadvali (eski bazadan xatosiz migratsiya bilan)
+    existing_tbl = cur.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name='companies'"
+    ).fetchone()
+
+    if existing_tbl is None:
+        cur.execute(
+            """
+            CREATE TABLE companies (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL DEFAULT 0,
+                name TEXT NOT NULL,
+                sector TEXT NOT NULL,
+                currency TEXT NOT NULL DEFAULT 'so''m',
+                cash_balance REAL NOT NULL DEFAULT 0,
+                created_at TEXT,
+                UNIQUE(user_id, name)
+            )
+            """
+        )
+    else:
+        cols = [r["name"] for r in cur.execute("PRAGMA table_info(companies)").fetchall()]
+        if "user_id" not in cols:
+            cur.execute("ALTER TABLE companies RENAME TO companies_legacy")
+            cur.execute(
+                """
+                CREATE TABLE companies (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER NOT NULL DEFAULT 0,
+                    name TEXT NOT NULL,
+                    sector TEXT NOT NULL,
+                    currency TEXT NOT NULL DEFAULT 'so''m',
+                    cash_balance REAL NOT NULL DEFAULT 0,
+                    created_at TEXT,
+                    UNIQUE(user_id, name)
+                )
+                """
+            )
+            cur.execute(
+                """
+                INSERT INTO companies (id, user_id, name, sector, currency, cash_balance, created_at)
+                SELECT id, 0, name, sector, currency, cash_balance, created_at FROM companies_legacy
+                """
+            )
+            cur.execute("DROP TABLE companies_legacy")
+
+    # 3. Operatsiyalar, Qarzlar, Ombor, Profil
     cur.execute(
         """
         CREATE TABLE IF NOT EXISTS transactions (
@@ -282,56 +392,186 @@ def init_db():
     conn.close()
 
 
-def ensure_default_company():
+# =========================================================
+# 2.1. FOYDALANUVCHI HISOBLARI (LOGIN / RO'YXATDAN O'TISH / MEHMON)
+# =========================================================
+def cleanup_old_guests(hours: int = 48):
+    """48 soatdan eski vaqtinchalik mehmon sessiyalarini tozalash."""
+    cutoff = (datetime.now() - timedelta(hours=hours)).isoformat()
     conn = get_conn()
-    cnt = conn.execute("SELECT COUNT(*) FROM companies").fetchone()[0]
-    if cnt == 0:
-        conn.execute(
-            "INSERT INTO companies (name, sector, currency, cash_balance, created_at) VALUES (?, ?, ?, ?, ?)",
-            ("Mening Korxonam", "Savdo (Do'kon / Ulgurji)", "so'm", 45_000_000.0, datetime.now().isoformat()),
-        )
-        conn.commit()
+    old_guests = conn.execute(
+        "SELECT id FROM users WHERE is_guest = 1 AND created_at < ?",
+        (cutoff,),
+    ).fetchall()
+    for g in old_guests:
+        uid = g["id"]
+        cids = [r["id"] for r in conn.execute("SELECT id FROM companies WHERE user_id = ?", (uid,)).fetchall()]
+        for cid in cids:
+            for tbl in ("transactions", "debts", "inventory", "company_profile"):
+                conn.execute(f"DELETE FROM {tbl} WHERE company_id = ?", (cid,))
+        conn.execute("DELETE FROM companies WHERE user_id = ?", (uid,))
+        conn.execute("DELETE FROM users WHERE id = ?", (uid,))
+    conn.commit()
     conn.close()
 
 
-def list_companies() -> list:
+def register_user(username: str, full_name: str, password: str) -> tuple:
+    uname = re.sub(r"\s+", "", str(username).strip().lower())
+    fname = str(full_name).strip()
+
+    if len(uname) < 3:
+        return False, "Login kamida 3 ta belgidan iborat bo'lishi kerak.", None
+    if not re.match(r"^[a-z0-9_.-]+$", uname):
+        return False, "Loginda faqat lotin harflari, raqamlar va _ . - belgilari bo'lishi mumkin.", None
+    if len(fname) < 2:
+        return False, "Ismingizni kiriting.", None
+    if len(password) < 4:
+        return False, "Parol kamida 4 ta belgidan iborat bo'lishi kerak.", None
+
+    pw_hash = hash_password(password)
     conn = get_conn()
-    rows = conn.execute("SELECT * FROM companies ORDER BY id ASC").fetchall()
+    try:
+        cur = conn.execute(
+            "INSERT INTO users (username, full_name, password_hash, is_guest, created_at) VALUES (?, ?, ?, 0, ?)",
+            (uname, fname, pw_hash, datetime.now().isoformat()),
+        )
+        uid = cur.lastrowid
+        conn.commit()
+        user = {"id": uid, "username": uname, "full_name": fname, "is_guest": 0}
+        return True, "Ro'yxatdan muvaffaqiyatli o'tdingiz!", user
+    except sqlite3.IntegrityError:
+        return False, "Bu login allaqachon band. Boshqa login tanlang.", None
+    finally:
+        conn.close()
+
+
+def authenticate_user(username: str, password: str) -> tuple:
+    uname = re.sub(r"\s+", "", str(username).strip().lower())
+    if not uname or not password:
+        return False, "Login va parolni kiriting.", None
+
+    conn = get_conn()
+    row = conn.execute(
+        "SELECT * FROM users WHERE username = ? AND is_guest = 0",
+        (uname,),
+    ).fetchone()
+    conn.close()
+
+    if row is None or not verify_password(password, row["password_hash"]):
+        return False, "Login yoki parol noto'g'ri.", None
+
+    user = {
+        "id": row["id"],
+        "username": row["username"],
+        "full_name": row["full_name"],
+        "is_guest": 0,
+    }
+    return True, "Xush kelibsiz!", user
+
+
+def create_guest_session_user() -> dict:
+    """Har bir mehmon qurilmasi uchun alohida izolyatsiyalangan demo hisob yaratadi."""
+    cleanup_old_guests(48)
+    guest_uname = f"mehmon_{secrets.token_hex(4)}"
+    pw_hash = hash_password(secrets.token_hex(8))
+    conn = get_conn()
+    cur = conn.execute(
+        "INSERT INTO users (username, full_name, password_hash, is_guest, created_at) VALUES (?, ?, ?, 1, ?)",
+        (guest_uname, "Mehmon foydalanuvchi", pw_hash, datetime.now().isoformat()),
+    )
+    uid = cur.lastrowid
+    conn.commit()
+    conn.close()
+
+    # Mehmon uchun darhol tayyor namuna korxona yaratib to'ldiramiz
+    cid = ensure_default_company(uid, default_name="Namuna Korxona")
+    load_demo_data(cid)
+    return {"id": uid, "username": guest_uname, "full_name": "Mehmon foydalanuvchi", "is_guest": 1}
+
+
+def change_user_password(user_id: int, old_password: str, new_password: str) -> tuple:
+    if len(new_password) < 4:
+        return False, "Yangi parol kamida 4 ta belgidan iborat bo'lishi kerak."
+    conn = get_conn()
+    row = conn.execute("SELECT password_hash FROM users WHERE id = ? AND is_guest = 0", (int(user_id),)).fetchone()
+    if row is None:
+        conn.close()
+        return False, "Foydalanuvchi topilmadi."
+    if not verify_password(old_password, row["password_hash"]):
+        conn.close()
+        return False, "Joriy parol noto'g'ri kiritildi."
+    new_hash = hash_password(new_password)
+    conn.execute("UPDATE users SET password_hash = ? WHERE id = ?", (new_hash, int(user_id)))
+    conn.commit()
+    conn.close()
+    return True, "Parol muvaffaqiyatli yangilandi!"
+
+
+# =========================================================
+# 2.2. KORXONALAR VA JADVALLAR (USER_ID BO'YICHA IZOLYATSIYA)
+# =========================================================
+def ensure_default_company(user_id: int, default_name: str = "Mening Korxonam") -> int:
+    conn = get_conn()
+    row = conn.execute("SELECT id FROM companies WHERE user_id = ? ORDER BY id ASC LIMIT 1", (int(user_id),)).fetchone()
+    if row is not None:
+        cid = row["id"]
+    else:
+        cur = conn.execute(
+            "INSERT INTO companies (user_id, name, sector, currency, cash_balance, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+            (int(user_id), default_name, "Savdo (Do'kon / Ulgurji)", "so'm", 45_000_000.0, datetime.now().isoformat()),
+        )
+        cid = cur.lastrowid
+        conn.commit()
+    conn.close()
+    return cid
+
+
+def list_companies(user_id: int) -> list:
+    conn = get_conn()
+    rows = conn.execute("SELECT * FROM companies WHERE user_id = ? ORDER BY id ASC", (int(user_id),)).fetchall()
     conn.close()
     return [dict(r) for r in rows]
 
 
-def create_company(name: str, sector: str, currency: str, cash_balance: float) -> tuple:
+def create_company(user_id: int, name: str, sector: str, currency: str, cash_balance: float) -> tuple:
     clean = str(name).strip()
     if not clean:
         return False, "Korxona nomini kiriting."
     conn = get_conn()
     try:
         conn.execute(
-            "INSERT INTO companies (name, sector, currency, cash_balance, created_at) VALUES (?, ?, ?, ?, ?)",
-            (clean, sector, currency, float(cash_balance), datetime.now().isoformat()),
+            "INSERT INTO companies (user_id, name, sector, currency, cash_balance, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+            (int(user_id), clean, sector, currency, float(cash_balance), datetime.now().isoformat()),
         )
         conn.commit()
         return True, f"'{clean}' korxonasi qo'shildi."
     except sqlite3.IntegrityError:
-        return False, "Bu nomdagi korxona allaqachon mavjud."
+        return False, "Sizda bu nomdagi korxona allaqachon mavjud."
     finally:
         conn.close()
 
 
-def update_company_cash(company_id: int, cash_balance: float):
+def update_company_cash(company_id: int, user_id: int, cash_balance: float):
     conn = get_conn()
-    conn.execute("UPDATE companies SET cash_balance = ? WHERE id = ?", (float(cash_balance), int(company_id)))
+    conn.execute(
+        "UPDATE companies SET cash_balance = ? WHERE id = ? AND user_id = ?",
+        (float(cash_balance), int(company_id), int(user_id)),
+    )
     conn.commit()
     conn.close()
 
 
-def delete_company(company_id: int):
+def delete_company(company_id: int, user_id: int):
     conn = get_conn()
-    for tbl in ("transactions", "debts", "inventory", "company_profile"):
-        conn.execute(f"DELETE FROM {tbl} WHERE company_id = ?", (int(company_id),))
-    conn.execute("DELETE FROM companies WHERE id = ?", (int(company_id),))
-    conn.commit()
+    owner = conn.execute(
+        "SELECT id FROM companies WHERE id = ? AND user_id = ?",
+        (int(company_id), int(user_id)),
+    ).fetchone()
+    if owner is not None:
+        for tbl in ("transactions", "debts", "inventory", "company_profile"):
+            conn.execute(f"DELETE FROM {tbl} WHERE company_id = ?", (int(company_id),))
+        conn.execute("DELETE FROM companies WHERE id = ? AND user_id = ?", (int(company_id), int(user_id)))
+        conn.commit()
     conn.close()
 
 
@@ -618,7 +858,10 @@ def load_demo_data(company_id: int):
     replace_transactions(company_id, tx_df)
     replace_debts(company_id, debts_df)
     replace_inventory(company_id, inv_df)
-    update_company_cash(company_id, 45_000_000.0)
+    conn = get_conn()
+    conn.execute("UPDATE companies SET cash_balance = ? WHERE id = ?", (45_000_000.0, int(company_id)))
+    conn.commit()
+    conn.close()
     save_profile(company_id, {
         **DEFAULT_PROFILE,
         "top3_mijoz_ulushi": 52.0,
@@ -1230,7 +1473,10 @@ def build_pdf_report(company: dict, res: dict) -> bytes:
         ("Biznes sog'lomlik bahosi", f"{res['umumiy_ball']:.1f} / 100"),
     ]
     for idx, (lbl, val) in enumerate(rows):
-        pdf.set_fill_color(241, 245, 249 if idx % 2 == 0 else 255)
+        if idx % 2 == 0:
+            pdf.set_fill_color(241, 245, 249)
+        else:
+            pdf.set_fill_color(255, 255, 255)
         is_bold = lbl in ("Sof foyda", "Biznes sog'lomlik bahosi")
         pdf.set_font("Helvetica", "B" if is_bold else "", 10)
         pdf.cell(110, 7, _pdf_safe(lbl), border=1, fill=True)
@@ -1300,7 +1546,7 @@ def build_excel_report(company: dict, res: dict) -> bytes:
 
 
 # =========================================================
-# 7. INTERFEYS YORDAMCHI KOMPONENTLARI
+# 7. INTERFEYS YORDAMCHI KOMPONENTLARI VA KIRISH EKRANI
 # =========================================================
 def render_kpi_card(label: str, value: str, note: str, tone: str = "muted"):
     tone_cls = {"good": "kpi-good", "warn": "kpi-warn", "bad": "kpi-bad"}.get(tone, "kpi-muted")
@@ -1343,18 +1589,104 @@ def render_issue_card(idx: int, item: dict):
     )
 
 
+def render_auth_screen():
+    """Shaxsiy kabinetga kirish, ro'yxatdan o'tish va alohida mehmon rejimi ekrani."""
+    _, center, _ = st.columns([1, 1.45, 1])
+    with center:
+        st.markdown(
+            """
+            <div class="auth-hero">
+                <h1>📊 Biznes Yordamchi</h1>
+                <p>Korxonangizning shaxsiy moliyaviy tahlil va 360° diagnostika kabineti</p>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
+        tab_login, tab_reg = st.tabs(["🔑 Shaxsiy kabinetga kirish", "📝 Ro'yxatdan o'tish"])
+
+        with tab_login:
+            with st.form("login_form"):
+                l_user = st.text_input("Login", placeholder="Masalan: sardor2026")
+                l_pass = st.text_input("Parol", type="password", placeholder="Parolingizni kiriting")
+                if st.form_submit_button("Kirish", type="primary", use_container_width=True):
+                    ok, msg, user = authenticate_user(l_user, l_pass)
+                    if ok:
+                        st.session_state["current_user"] = user
+                        st.success(msg)
+                        st.rerun()
+                    else:
+                        st.error(msg)
+
+        with tab_reg:
+            with st.form("register_form"):
+                r_name = st.text_input("Ism va familiyangiz", placeholder="Masalan: Sardor Karimov")
+                r_user = st.text_input("Yangi login (lotin harflarida)", placeholder="Masalan: sardor2026")
+                r_pass1 = st.text_input("Parol o'ylab toping", type="password", placeholder="Kamida 4 ta belgi")
+                r_pass2 = st.text_input("Parolni takrorlang", type="password", placeholder="Parolni qayta yozing")
+                if st.form_submit_button("Ro'yxatdan o'tish va kirish", type="primary", use_container_width=True):
+                    if r_pass1 != r_pass2:
+                        st.error("Parollar bir-biriga mos kelmadi.")
+                    else:
+                        ok, msg, user = register_user(r_user, r_name, r_pass1)
+                        if ok:
+                            ensure_default_company(user["id"])
+                            st.session_state["current_user"] = user
+                            st.success(msg)
+                            st.rerun()
+                        else:
+                            st.error(msg)
+
+        st.markdown("<div style='height:10px'></div>", unsafe_allow_html=True)
+        with st.container(border=True):
+            st.markdown("**👀 Avval sinab ko'rmoqchimisiz?**")
+            st.caption(
+                "Mehmon rejimida siz uchun alohida toza namuna korxona ochiladi — "
+                "boshqa foydalanuvchilar ma'lumotlari aralashmaydi."
+            )
+            if st.button("✨ Ro'yxatdan o'tmasdan sinab ko'rish (Mehmon rejimi)", use_container_width=True):
+                st.session_state["current_user"] = create_guest_session_user()
+                st.rerun()
+
+        st.caption("🔒 Har bir foydalanuvchining korxona va moliyaviy raqamlari faqat uning shaxsiy kabinetida ko'rinadi.")
+
+
 # =========================================================
 # 8. ASOSIY ILOVA OQIMI
 # =========================================================
 def main():
     init_db()
-    ensure_default_company()
-    companies = list_companies()
+
+    # Foydalanuvchi tizimga kirmagan bo'lsa — Kirish ekranini ko'rsatamiz
+    user = st.session_state.get("current_user")
+    if not user:
+        render_auth_screen()
+        return
+
+    user_id = int(user["id"])
+    is_guest = bool(user.get("is_guest", 0))
+
+    ensure_default_company(user_id)
+    companies = list_companies(user_id)
 
     # --- CHAP TOMONDAGI SODDA MENYU (SIDEBAR) ---
     with st.sidebar:
         st.markdown("## 📊 Biznes Yordamchi")
-        st.caption("Oddiy va tushunarli biznes tahlili")
+
+        # Foydalanuvchi shaxsiy kabinet kartasi
+        role_label = "Vaqtinchalik mehmon rejimi" if is_guest else f"Login: @{user['username']}"
+        st.markdown(
+            f"""
+            <div class="user-badge">
+                <p class="user-badge-name">👤 {user['full_name']}</p>
+                <p class="user-badge-sub">{role_label}</p>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
+        if is_guest:
+            st.info("Ma'lumotlaringiz doimiy saqlanishi uchun chiqib ro'yxatdan o'ting.")
 
         menu = st.radio(
             "Bo'limni tanlang:",
@@ -1383,7 +1715,7 @@ def main():
             format="%.0f",
         )
         if abs(new_cash - float(company["cash_balance"])) > 0.01:
-            update_company_cash(company["id"], new_cash)
+            update_company_cash(company["id"], user_id, new_cash)
             company["cash_balance"] = new_cash
 
         with st.expander("➕ Yangi korxona qo'shish"):
@@ -1393,7 +1725,7 @@ def main():
                 c_curr = st.selectbox("Valyuta", ["so'm", "USD", "RUB"])
                 c_cash = st.number_input("Boshlang'ich kassa", min_value=0.0, value=0.0, step=1_000_000.0)
                 if st.form_submit_button("Qo'shish", use_container_width=True, type="primary"):
-                    ok, msg = create_company(c_name, c_sector, c_curr, c_cash)
+                    ok, msg = create_company(user_id, c_name, c_sector, c_curr, c_cash)
                     if ok:
                         st.success(msg)
                         st.rerun()
@@ -1404,8 +1736,29 @@ def main():
             with st.expander("🗑️ Korxonani o'chirish"):
                 st.warning(f"'{company['name']}' va uning barcha ma'lumotlari o'chadi.")
                 if st.button("Ha, o'chirish", use_container_width=True):
-                    delete_company(company["id"])
+                    delete_company(company["id"], user_id)
                     st.rerun()
+
+        st.divider()
+        if not is_guest:
+            with st.expander("🔑 Parolni o'zgartirish"):
+                with st.form("change_pw_form", clear_on_submit=True):
+                    old_p = st.text_input("Joriy parol", type="password")
+                    new_p1 = st.text_input("Yangi parol", type="password")
+                    new_p2 = st.text_input("Yangi parolni tasdiqlang", type="password")
+                    if st.form_submit_button("Yangilash", use_container_width=True):
+                        if new_p1 != new_p2:
+                            st.error("Yangi parollar mos kelmadi.")
+                        else:
+                            ok, msg = change_user_password(user_id, old_p, new_p1)
+                            if ok:
+                                st.success(msg)
+                            else:
+                                st.error(msg)
+
+        if st.button("🚪 Kabinetdan chiqish", use_container_width=True):
+            st.session_state.pop("current_user", None)
+            st.rerun()
 
     # Ma'lumotlarni yuklash va hisoblash
     tx_df = load_table("transactions", company["id"])
@@ -1434,14 +1787,14 @@ def main():
             st.markdown(
                 """
                 <div class="hint-box">
-                    <b>👋 Xush kelibsiz! Boshlash juda oson — atigi 2 ta qadam:</b><br>
+                    <b>👋 Shaxsiy kabinetingizga xush kelibsiz! Boshlash juda oson — atigi 2 ta qadam:</b><br>
                     1. Tizim qanday ishlashini darhol ko'rish uchun pastdagi <b>"Namuna ma'lumot bilan sinab ko'rish"</b> tugmasini bosing.<br>
                     2. O'zingizning raqamlaringizni kiritish uchun chap menyudan <b>"📥 Ma'lumot kiritish"</b> bo'limiga o'ting.
                 </div>
                 """,
                 unsafe_allow_html=True,
             )
-            b1, b2 = st.columns([1, 2])
+            b1, _ = st.columns([1, 2])
             if b1.button("✨ Namuna ma'lumot bilan sinab ko'rish", type="primary", use_container_width=True):
                 load_demo_data(company["id"])
                 st.success("Namuna ma'lumotlar yuklandi!")
