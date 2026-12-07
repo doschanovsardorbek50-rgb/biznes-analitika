@@ -1,10 +1,13 @@
 import hashlib
 import hmac
 import io
+import os
 import re
 import secrets
 import sqlite3
+import ssl
 from datetime import date, datetime, timedelta
+from urllib.parse import unquote, urlparse
 
 import numpy as np
 import pandas as pd
@@ -16,6 +19,13 @@ try:
     FPDF_AVAILABLE = True
 except ImportError:
     FPDF_AVAILABLE = False
+
+try:
+    import pg8000.dbapi as pg_dbapi
+    PG_DRIVER = "pg8000"
+except ImportError:
+    pg_dbapi = None
+    PG_DRIVER = None
 
 # =========================================================
 # 1. SAHIFA SOZLAMALARI VA ZAMONAVIY SODDA DIZAYN (CSS)
@@ -87,7 +97,7 @@ CUSTOM_CSS = """
         border: 1px solid #BFDBFE;
         border-radius: 12px;
         padding: 12px 14px;
-        margin-bottom: 12px;
+        margin-bottom: 10px;
     }
     .user-badge-name {
         font-size: 0.96rem;
@@ -99,6 +109,24 @@ CUSTOM_CSS = """
         font-size: 0.80rem;
         color: #475569;
         margin: 2px 0 0 0;
+    }
+    .db-pill {
+        font-size: 0.78rem;
+        font-weight: 600;
+        border-radius: 8px;
+        padding: 6px 10px;
+        margin-bottom: 10px;
+        text-align: center;
+    }
+    .db-cloud {
+        background: #F0FDF4;
+        color: #15803D;
+        border: 1px solid #BBF7D0;
+    }
+    .db-local {
+        background: #F8FAFC;
+        color: #475569;
+        border: 1px solid #E2E8F0;
     }
     /* Yuqori sarlavha kartasi */
     .hero-card {
@@ -206,7 +234,7 @@ CUSTOM_CSS = """
 st.markdown(CUSTOM_CSS, unsafe_allow_html=True)
 
 # =========================================================
-# 2. MA'LUMOTLAR BAZASI (SQLITE), SOHA ME'YORLARI VA XAVFSIZLIK
+# 2. MA'LUMOTLAR BAZASI (SUPABASE POSTGRESQL + SQLITE ZAXIRA)
 # =========================================================
 DB_PATH = "biznes_yordamchi.db"
 
@@ -236,11 +264,115 @@ DEFAULT_PROFILE = {
     "asosiy_yetkazuvchi_ulushi": 40.0,
 }
 
+# Baza holati (Supabase ulanganmi yoki lokal SQLite ishlayaptimi)
+_DB_RUNTIME = {
+    "backend": "sqlite",   # "postgres" yoki "sqlite"
+    "pg_url": None,
+    "error": None,
+    "initialized": False,
+}
+
+
+def _read_database_url() -> str:
+    """Streamlit Secrets yoki muhit o'zgaruvchisidan DATABASE_URL ni o'qiydi."""
+    url = ""
+    try:
+        if hasattr(st, "secrets"):
+            if "DATABASE_URL" in st.secrets:
+                url = str(st.secrets["DATABASE_URL"]).strip()
+            elif "supabase" in st.secrets and "DATABASE_URL" in st.secrets["supabase"]:
+                url = str(st.secrets["supabase"]["DATABASE_URL"]).strip()
+    except Exception:
+        pass
+    if not url:
+        url = os.environ.get("DATABASE_URL", "").strip()
+    return url
+
+
+def _parse_pg_params(db_url: str) -> dict:
+    """PostgreSQL ulanish havolasini pg8000 parametrlariga ajratadi."""
+    normalized = db_url.replace("postgres://", "postgresql://", 1)
+    parsed = urlparse(normalized)
+    if not parsed.hostname or not parsed.username:
+        raise ValueError("DATABASE_URL formati noto'g'ri.")
+    if "[YOUR-PASSWORD]" in db_url:
+        raise ValueError("DATABASE_URL ichidagi [YOUR-PASSWORD] o'rniga o'z parolingizni yozing.")
+    ssl_ctx = ssl.create_default_context()
+    ssl_ctx.check_hostname = False
+    ssl_ctx.verify_mode = ssl.CERT_NONE
+    return {
+        "user": unquote(parsed.username),
+        "password": unquote(parsed.password or ""),
+        "host": parsed.hostname,
+        "port": int(parsed.port or 5432),
+        "database": (parsed.path or "/postgres").lstrip("/") or "postgres",
+        "ssl_context": ssl_ctx,
+        "timeout": 10,
+    }
+
+
+def _open_pg_conn(db_url: str):
+    if pg_dbapi is None:
+        raise RuntimeError("pg8000 kutubxonasi o'rnatilmagan (requirements.txt ga 'pg8000' qo'shing).")
+    params = _parse_pg_params(db_url)
+    return pg_dbapi.connect(**params)
+
+
+def _is_postgres() -> bool:
+    return _DB_RUNTIME["backend"] == "postgres"
+
+
+def _sql(query: str) -> str:
+    """SQLite '?' belgilarini PostgreSQL uchun '%s' ga o'giradi."""
+    return query.replace("?", "%s") if _is_postgres() else query
+
+
+def _is_unique_violation(exc: Exception) -> bool:
+    if isinstance(exc, sqlite3.IntegrityError):
+        return True
+    msg = str(exc).lower()
+    return any(k in msg for k in ("23505", "unique", "duplicate key"))
+
 
 def get_conn():
+    if _is_postgres():
+        return _open_pg_conn(_DB_RUNTIME["pg_url"])
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
     return conn
+
+
+def _fetch_all_dicts(cur) -> list:
+    rows = cur.fetchall()
+    if not rows:
+        return []
+    cols = [d[0] for d in cur.description]
+    return [dict(zip(cols, r)) for r in rows]
+
+
+def _fetch_one_dict(cur):
+    row = cur.fetchone()
+    if row is None:
+        return None
+    cols = [d[0] for d in cur.description]
+    return dict(zip(cols, row))
+
+
+def _fetch_df(cur) -> pd.DataFrame:
+    rows = cur.fetchall()
+    cols = [d[0] for d in cur.description] if cur.description else []
+    return pd.DataFrame(rows, columns=cols)
+
+
+def _insert_and_get_id(conn, query: str, params: tuple) -> int:
+    cur = conn.cursor()
+    if _is_postgres():
+        cur.execute(_sql(query) + " RETURNING id", params)
+        new_id = cur.fetchone()[0]
+    else:
+        cur.execute(query, params)
+        new_id = cur.lastrowid
+    return int(new_id)
 
 
 def hash_password(password: str, salt: str = None) -> str:
@@ -260,11 +392,102 @@ def verify_password(password: str, stored_hash: str) -> bool:
         return False
 
 
-def init_db():
-    conn = get_conn()
+def _create_pg_tables(conn):
     cur = conn.cursor()
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS users (
+            id SERIAL PRIMARY KEY,
+            username TEXT UNIQUE NOT NULL,
+            full_name TEXT NOT NULL,
+            password_hash TEXT NOT NULL,
+            is_guest INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT
+        )
+        """
+    )
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS companies (
+            id SERIAL PRIMARY KEY,
+            user_id INTEGER NOT NULL DEFAULT 0,
+            name TEXT NOT NULL,
+            sector TEXT NOT NULL,
+            currency TEXT NOT NULL DEFAULT 'so''m',
+            cash_balance DOUBLE PRECISION NOT NULL DEFAULT 0,
+            created_at TEXT,
+            UNIQUE(user_id, name)
+        )
+        """
+    )
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS transactions (
+            id SERIAL PRIMARY KEY,
+            company_id INTEGER NOT NULL,
+            tx_date TEXT NOT NULL,
+            category TEXT NOT NULL DEFAULT 'Umumiy',
+            item_name TEXT NOT NULL,
+            qty DOUBLE PRECISION NOT NULL DEFAULT 1,
+            revenue DOUBLE PRECISION NOT NULL DEFAULT 0,
+            cogs DOUBLE PRECISION NOT NULL DEFAULT 0,
+            opex DOUBLE PRECISION NOT NULL DEFAULT 0
+        )
+        """
+    )
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS debts (
+            id SERIAL PRIMARY KEY,
+            company_id INTEGER NOT NULL,
+            counterparty TEXT NOT NULL,
+            debt_type TEXT NOT NULL,
+            amount DOUBLE PRECISION NOT NULL DEFAULT 0,
+            due_date TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'Faol'
+        )
+        """
+    )
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS inventory (
+            id SERIAL PRIMARY KEY,
+            company_id INTEGER NOT NULL,
+            item_name TEXT NOT NULL,
+            category TEXT NOT NULL DEFAULT 'Umumiy',
+            qty DOUBLE PRECISION NOT NULL DEFAULT 0,
+            unit_cost DOUBLE PRECISION NOT NULL DEFAULT 0,
+            last_sale_date TEXT NOT NULL
+        )
+        """
+    )
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS company_profile (
+            company_id INTEGER PRIMARY KEY,
+            davr_kun INTEGER DEFAULT 30,
+            jami_mijozlar INTEGER DEFAULT 120,
+            yangi_mijozlar INTEGER DEFAULT 25,
+            qayta_mijozlar INTEGER DEFAULT 55,
+            reklama_xarajati DOUBLE PRECISION DEFAULT 6000000,
+            mijoz_davomiyligi_oy DOUBLE PRECISION DEFAULT 8,
+            top3_mijoz_ulushi DOUBLE PRECISION DEFAULT 35,
+            xodimlar_soni INTEGER DEFAULT 10,
+            oylik_fondi DOUBLE PRECISION DEFAULT 40000000,
+            ketgan_xodimlar INTEGER DEFAULT 1,
+            reja_bajarilishi DOUBLE PRECISION DEFAULT 80,
+            brak_qaytarilish DOUBLE PRECISION DEFAULT 3,
+            bajarilish_vaqti_kun DOUBLE PRECISION DEFAULT 2,
+            quvvat_bandligi DOUBLE PRECISION DEFAULT 75,
+            asosiy_yetkazuvchi_ulushi DOUBLE PRECISION DEFAULT 40
+        )
+        """
+    )
+    conn.commit()
 
-    # 1. Foydalanuvchilar jadvali
+
+def _create_sqlite_tables(conn):
+    cur = conn.cursor()
     cur.execute(
         """
         CREATE TABLE IF NOT EXISTS users (
@@ -277,8 +500,6 @@ def init_db():
         )
         """
     )
-
-    # 2. Korxonalar jadvali (eski bazadan xatosiz migratsiya bilan)
     existing_tbl = cur.execute(
         "SELECT name FROM sqlite_master WHERE type='table' AND name='companies'"
     ).fetchone()
@@ -299,7 +520,7 @@ def init_db():
             """
         )
     else:
-        cols = [r["name"] for r in cur.execute("PRAGMA table_info(companies)").fetchall()]
+        cols = [r[1] for r in cur.execute("PRAGMA table_info(companies)").fetchall()]
         if "user_id" not in cols:
             cur.execute("ALTER TABLE companies RENAME TO companies_legacy")
             cur.execute(
@@ -324,7 +545,6 @@ def init_db():
             )
             cur.execute("DROP TABLE companies_legacy")
 
-    # 3. Operatsiyalar, Qarzlar, Ombor, Profil
     cur.execute(
         """
         CREATE TABLE IF NOT EXISTS transactions (
@@ -389,7 +609,41 @@ def init_db():
         """
     )
     conn.commit()
-    conn.close()
+
+
+def init_db(force: bool = False):
+    """Supabase DATABASE_URL topilsa unga ulanadi, aks holda xatosiz SQLite ga o'tadi."""
+    if _DB_RUNTIME["initialized"] and not force:
+        return
+
+    db_url = _read_database_url()
+    if db_url:
+        try:
+            conn = _open_pg_conn(db_url)
+            try:
+                _create_pg_tables(conn)
+            finally:
+                conn.close()
+            _DB_RUNTIME["backend"] = "postgres"
+            _DB_RUNTIME["pg_url"] = db_url
+            _DB_RUNTIME["error"] = None
+            _DB_RUNTIME["initialized"] = True
+            return
+        except Exception as exc:
+            _DB_RUNTIME["backend"] = "sqlite"
+            _DB_RUNTIME["pg_url"] = None
+            _DB_RUNTIME["error"] = str(exc)
+    else:
+        _DB_RUNTIME["backend"] = "sqlite"
+        _DB_RUNTIME["pg_url"] = None
+        _DB_RUNTIME["error"] = None
+
+    conn = sqlite3.connect(DB_PATH)
+    try:
+        _create_sqlite_tables(conn)
+    finally:
+        conn.close()
+    _DB_RUNTIME["initialized"] = True
 
 
 # =========================================================
@@ -399,20 +653,22 @@ def cleanup_old_guests(hours: int = 48):
     """48 soatdan eski vaqtinchalik mehmon sessiyalarini tozalash."""
     cutoff = (datetime.now() - timedelta(hours=hours)).isoformat()
     conn = get_conn()
-    old_guests = conn.execute(
-        "SELECT id FROM users WHERE is_guest = 1 AND created_at < ?",
-        (cutoff,),
-    ).fetchall()
-    for g in old_guests:
-        uid = g["id"]
-        cids = [r["id"] for r in conn.execute("SELECT id FROM companies WHERE user_id = ?", (uid,)).fetchall()]
-        for cid in cids:
-            for tbl in ("transactions", "debts", "inventory", "company_profile"):
-                conn.execute(f"DELETE FROM {tbl} WHERE company_id = ?", (cid,))
-        conn.execute("DELETE FROM companies WHERE user_id = ?", (uid,))
-        conn.execute("DELETE FROM users WHERE id = ?", (uid,))
-    conn.commit()
-    conn.close()
+    try:
+        cur = conn.cursor()
+        cur.execute(_sql("SELECT id FROM users WHERE is_guest = 1 AND created_at < ?"), (cutoff,))
+        old_guests = cur.fetchall()
+        for g in old_guests:
+            uid = int(g[0])
+            cur.execute(_sql("SELECT id FROM companies WHERE user_id = ?"), (uid,))
+            cids = [int(r[0]) for r in cur.fetchall()]
+            for cid in cids:
+                for tbl in ("transactions", "debts", "inventory", "company_profile"):
+                    cur.execute(_sql(f"DELETE FROM {tbl} WHERE company_id = ?"), (cid,))
+            cur.execute(_sql("DELETE FROM companies WHERE user_id = ?"), (uid,))
+            cur.execute(_sql("DELETE FROM users WHERE id = ?"), (uid,))
+        conn.commit()
+    finally:
+        conn.close()
 
 
 def register_user(username: str, full_name: str, password: str) -> tuple:
@@ -431,16 +687,19 @@ def register_user(username: str, full_name: str, password: str) -> tuple:
     pw_hash = hash_password(password)
     conn = get_conn()
     try:
-        cur = conn.execute(
+        uid = _insert_and_get_id(
+            conn,
             "INSERT INTO users (username, full_name, password_hash, is_guest, created_at) VALUES (?, ?, ?, 0, ?)",
             (uname, fname, pw_hash, datetime.now().isoformat()),
         )
-        uid = cur.lastrowid
         conn.commit()
         user = {"id": uid, "username": uname, "full_name": fname, "is_guest": 0}
         return True, "Ro'yxatdan muvaffaqiyatli o'tdingiz!", user
-    except sqlite3.IntegrityError:
-        return False, "Bu login allaqachon band. Boshqa login tanlang.", None
+    except Exception as exc:
+        conn.rollback()
+        if _is_unique_violation(exc):
+            return False, "Bu login allaqachon band. Boshqa login tanlang.", None
+        return False, f"Ro'yxatdan o'tishda xatolik: {exc}", None
     finally:
         conn.close()
 
@@ -451,17 +710,18 @@ def authenticate_user(username: str, password: str) -> tuple:
         return False, "Login va parolni kiriting.", None
 
     conn = get_conn()
-    row = conn.execute(
-        "SELECT * FROM users WHERE username = ? AND is_guest = 0",
-        (uname,),
-    ).fetchone()
-    conn.close()
+    try:
+        cur = conn.cursor()
+        cur.execute(_sql("SELECT * FROM users WHERE username = ? AND is_guest = 0"), (uname,))
+        row = _fetch_one_dict(cur)
+    finally:
+        conn.close()
 
     if row is None or not verify_password(password, row["password_hash"]):
         return False, "Login yoki parol noto'g'ri.", None
 
     user = {
-        "id": row["id"],
+        "id": int(row["id"]),
         "username": row["username"],
         "full_name": row["full_name"],
         "is_guest": 0,
@@ -475,15 +735,16 @@ def create_guest_session_user() -> dict:
     guest_uname = f"mehmon_{secrets.token_hex(4)}"
     pw_hash = hash_password(secrets.token_hex(8))
     conn = get_conn()
-    cur = conn.execute(
-        "INSERT INTO users (username, full_name, password_hash, is_guest, created_at) VALUES (?, ?, ?, 1, ?)",
-        (guest_uname, "Mehmon foydalanuvchi", pw_hash, datetime.now().isoformat()),
-    )
-    uid = cur.lastrowid
-    conn.commit()
-    conn.close()
+    try:
+        uid = _insert_and_get_id(
+            conn,
+            "INSERT INTO users (username, full_name, password_hash, is_guest, created_at) VALUES (?, ?, ?, 1, ?)",
+            (guest_uname, "Mehmon foydalanuvchi", pw_hash, datetime.now().isoformat()),
+        )
+        conn.commit()
+    finally:
+        conn.close()
 
-    # Mehmon uchun darhol tayyor namuna korxona yaratib to'ldiramiz
     cid = ensure_default_company(uid, default_name="Namuna Korxona")
     load_demo_data(cid)
     return {"id": uid, "username": guest_uname, "full_name": "Mehmon foydalanuvchi", "is_guest": 1}
@@ -493,18 +754,20 @@ def change_user_password(user_id: int, old_password: str, new_password: str) -> 
     if len(new_password) < 4:
         return False, "Yangi parol kamida 4 ta belgidan iborat bo'lishi kerak."
     conn = get_conn()
-    row = conn.execute("SELECT password_hash FROM users WHERE id = ? AND is_guest = 0", (int(user_id),)).fetchone()
-    if row is None:
+    try:
+        cur = conn.cursor()
+        cur.execute(_sql("SELECT password_hash FROM users WHERE id = ? AND is_guest = 0"), (int(user_id),))
+        row = _fetch_one_dict(cur)
+        if row is None:
+            return False, "Foydalanuvchi topilmadi."
+        if not verify_password(old_password, row["password_hash"]):
+            return False, "Joriy parol noto'g'ri kiritildi."
+        new_hash = hash_password(new_password)
+        cur.execute(_sql("UPDATE users SET password_hash = ? WHERE id = ?"), (new_hash, int(user_id)))
+        conn.commit()
+        return True, "Parol muvaffaqiyatli yangilandi!"
+    finally:
         conn.close()
-        return False, "Foydalanuvchi topilmadi."
-    if not verify_password(old_password, row["password_hash"]):
-        conn.close()
-        return False, "Joriy parol noto'g'ri kiritildi."
-    new_hash = hash_password(new_password)
-    conn.execute("UPDATE users SET password_hash = ? WHERE id = ?", (new_hash, int(user_id)))
-    conn.commit()
-    conn.close()
-    return True, "Parol muvaffaqiyatli yangilandi!"
 
 
 # =========================================================
@@ -512,25 +775,32 @@ def change_user_password(user_id: int, old_password: str, new_password: str) -> 
 # =========================================================
 def ensure_default_company(user_id: int, default_name: str = "Mening Korxonam") -> int:
     conn = get_conn()
-    row = conn.execute("SELECT id FROM companies WHERE user_id = ? ORDER BY id ASC LIMIT 1", (int(user_id),)).fetchone()
-    if row is not None:
-        cid = row["id"]
-    else:
-        cur = conn.execute(
-            "INSERT INTO companies (user_id, name, sector, currency, cash_balance, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-            (int(user_id), default_name, "Savdo (Do'kon / Ulgurji)", "so'm", 45_000_000.0, datetime.now().isoformat()),
-        )
-        cid = cur.lastrowid
-        conn.commit()
-    conn.close()
-    return cid
+    try:
+        cur = conn.cursor()
+        cur.execute(_sql("SELECT id FROM companies WHERE user_id = ? ORDER BY id ASC LIMIT 1"), (int(user_id),))
+        row = cur.fetchone()
+        if row is not None:
+            cid = int(row[0])
+        else:
+            cid = _insert_and_get_id(
+                conn,
+                "INSERT INTO companies (user_id, name, sector, currency, cash_balance, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (int(user_id), default_name, "Savdo (Do'kon / Ulgurji)", "so'm", 45_000_000.0, datetime.now().isoformat()),
+            )
+            conn.commit()
+        return cid
+    finally:
+        conn.close()
 
 
 def list_companies(user_id: int) -> list:
     conn = get_conn()
-    rows = conn.execute("SELECT * FROM companies WHERE user_id = ? ORDER BY id ASC", (int(user_id),)).fetchall()
-    conn.close()
-    return [dict(r) for r in rows]
+    try:
+        cur = conn.cursor()
+        cur.execute(_sql("SELECT * FROM companies WHERE user_id = ? ORDER BY id ASC"), (int(user_id),))
+        return _fetch_all_dicts(cur)
+    finally:
+        conn.close()
 
 
 def create_company(user_id: int, name: str, sector: str, currency: str, cash_balance: float) -> tuple:
@@ -539,53 +809,124 @@ def create_company(user_id: int, name: str, sector: str, currency: str, cash_bal
         return False, "Korxona nomini kiriting."
     conn = get_conn()
     try:
-        conn.execute(
+        _insert_and_get_id(
+            conn,
             "INSERT INTO companies (user_id, name, sector, currency, cash_balance, created_at) VALUES (?, ?, ?, ?, ?, ?)",
             (int(user_id), clean, sector, currency, float(cash_balance), datetime.now().isoformat()),
         )
         conn.commit()
         return True, f"'{clean}' korxonasi qo'shildi."
-    except sqlite3.IntegrityError:
-        return False, "Sizda bu nomdagi korxona allaqachon mavjud."
+    except Exception as exc:
+        conn.rollback()
+        if _is_unique_violation(exc):
+            return False, "Sizda bu nomdagi korxona allaqachon mavjud."
+        return False, f"Korxona qo'shishda xatolik: {exc}"
     finally:
         conn.close()
 
 
 def update_company_cash(company_id: int, user_id: int, cash_balance: float):
     conn = get_conn()
-    conn.execute(
-        "UPDATE companies SET cash_balance = ? WHERE id = ? AND user_id = ?",
-        (float(cash_balance), int(company_id), int(user_id)),
-    )
-    conn.commit()
-    conn.close()
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            _sql("UPDATE companies SET cash_balance = ? WHERE id = ? AND user_id = ?"),
+            (float(cash_balance), int(company_id), int(user_id)),
+        )
+        conn.commit()
+    finally:
+        conn.close()
 
 
 def delete_company(company_id: int, user_id: int):
     conn = get_conn()
-    owner = conn.execute(
-        "SELECT id FROM companies WHERE id = ? AND user_id = ?",
-        (int(company_id), int(user_id)),
-    ).fetchone()
-    if owner is not None:
-        for tbl in ("transactions", "debts", "inventory", "company_profile"):
-            conn.execute(f"DELETE FROM {tbl} WHERE company_id = ?", (int(company_id),))
-        conn.execute("DELETE FROM companies WHERE id = ? AND user_id = ?", (int(company_id), int(user_id)))
-        conn.commit()
-    conn.close()
+    try:
+        cur = conn.cursor()
+        cur.execute(_sql("SELECT id FROM companies WHERE id = ? AND user_id = ?"), (int(company_id), int(user_id)))
+        if cur.fetchone() is not None:
+            for tbl in ("transactions", "debts", "inventory", "company_profile"):
+                cur.execute(_sql(f"DELETE FROM {tbl} WHERE company_id = ?"), (int(company_id),))
+            cur.execute(_sql("DELETE FROM companies WHERE id = ? AND user_id = ?"), (int(company_id), int(user_id)))
+            conn.commit()
+    finally:
+        conn.close()
+
+
+def load_company_bundle(company_id: int) -> tuple:
+    """Bitta ulanishda barcha 4 ta jadvalni (savdo, qarz, ombor, profil) tezkor yuklaydi."""
+    cid = int(company_id)
+    conn = get_conn()
+    try:
+        cur = conn.cursor()
+        cur.execute(_sql("SELECT * FROM transactions WHERE company_id = ?"), (cid,))
+        tx_df = _fetch_df(cur)
+
+        cur.execute(_sql("SELECT * FROM debts WHERE company_id = ?"), (cid,))
+        debts_df = _fetch_df(cur)
+
+        cur.execute(_sql("SELECT * FROM inventory WHERE company_id = ?"), (cid,))
+        inv_df = _fetch_df(cur)
+
+        cur.execute(_sql("SELECT * FROM company_profile WHERE company_id = ?"), (cid,))
+        row = _fetch_one_dict(cur)
+        prof = dict(DEFAULT_PROFILE)
+        if row is not None:
+            for k in DEFAULT_PROFILE:
+                if k in row and row[k] is not None:
+                    prof[k] = row[k]
+        return tx_df, debts_df, inv_df, prof
+    finally:
+        conn.close()
 
 
 def load_table(table: str, company_id: int) -> pd.DataFrame:
     conn = get_conn()
-    df = pd.read_sql_query(f"SELECT * FROM {table} WHERE company_id = ?", conn, params=(int(company_id),))
-    conn.close()
-    return df
+    try:
+        cur = conn.cursor()
+        cur.execute(_sql(f"SELECT * FROM {table} WHERE company_id = ?"), (int(company_id),))
+        return _fetch_df(cur)
+    finally:
+        conn.close()
 
 
 def replace_transactions(company_id: int, df: pd.DataFrame):
     conn = get_conn()
-    conn.execute("DELETE FROM transactions WHERE company_id = ?", (int(company_id),))
-    if df is not None and not df.empty:
+    try:
+        cur = conn.cursor()
+        cur.execute(_sql("DELETE FROM transactions WHERE company_id = ?"), (int(company_id),))
+        if df is not None and not df.empty:
+            rows = []
+            for _, r in df.iterrows():
+                rows.append((
+                    int(company_id),
+                    _clean_date_str(r.get("tx_date")),
+                    _clean_text(r.get("category"), "Umumiy"),
+                    _clean_text(r.get("item_name"), "Nomsiz mahsulot"),
+                    _clean_num(r.get("qty"), 1.0),
+                    _clean_num(r.get("revenue"), 0.0),
+                    _clean_num(r.get("cogs"), 0.0),
+                    _clean_num(r.get("opex"), 0.0),
+                ))
+            cur.executemany(
+                _sql(
+                    """
+                    INSERT INTO transactions (company_id, tx_date, category, item_name, qty, revenue, cogs, opex)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """
+                ),
+                rows,
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def append_transactions(company_id: int, df: pd.DataFrame):
+    if df is None or df.empty:
+        return
+    conn = get_conn()
+    try:
+        cur = conn.cursor()
         rows = []
         for _, r in df.iterrows():
             rows.append((
@@ -598,148 +939,140 @@ def replace_transactions(company_id: int, df: pd.DataFrame):
                 _clean_num(r.get("cogs"), 0.0),
                 _clean_num(r.get("opex"), 0.0),
             ))
-        conn.executemany(
-            """
-            INSERT INTO transactions (company_id, tx_date, category, item_name, qty, revenue, cogs, opex)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            """,
+        cur.executemany(
+            _sql(
+                """
+                INSERT INTO transactions (company_id, tx_date, category, item_name, qty, revenue, cogs, opex)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """
+            ),
             rows,
         )
-    conn.commit()
-    conn.close()
-
-
-def append_transactions(company_id: int, df: pd.DataFrame):
-    if df is None or df.empty:
-        return
-    conn = get_conn()
-    rows = []
-    for _, r in df.iterrows():
-        rows.append((
-            int(company_id),
-            _clean_date_str(r.get("tx_date")),
-            _clean_text(r.get("category"), "Umumiy"),
-            _clean_text(r.get("item_name"), "Nomsiz mahsulot"),
-            _clean_num(r.get("qty"), 1.0),
-            _clean_num(r.get("revenue"), 0.0),
-            _clean_num(r.get("cogs"), 0.0),
-            _clean_num(r.get("opex"), 0.0),
-        ))
-    conn.executemany(
-        """
-        INSERT INTO transactions (company_id, tx_date, category, item_name, qty, revenue, cogs, opex)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-        """,
-        rows,
-    )
-    conn.commit()
-    conn.close()
+        conn.commit()
+    finally:
+        conn.close()
 
 
 def replace_debts(company_id: int, df: pd.DataFrame):
     conn = get_conn()
-    conn.execute("DELETE FROM debts WHERE company_id = ?", (int(company_id),))
-    if df is not None and not df.empty:
-        rows = []
-        for _, r in df.iterrows():
-            rows.append((
-                int(company_id),
-                _clean_text(r.get("counterparty"), "Noma'lum hamkor"),
-                _normalize_debt_type(r.get("debt_type")),
-                _clean_num(r.get("amount"), 0.0),
-                _clean_date_str(r.get("due_date")),
-                _normalize_debt_status(r.get("status"), _clean_date_str(r.get("due_date"))),
-            ))
-        conn.executemany(
-            "INSERT INTO debts (company_id, counterparty, debt_type, amount, due_date, status) VALUES (?, ?, ?, ?, ?, ?)",
-            rows,
-        )
-    conn.commit()
-    conn.close()
+    try:
+        cur = conn.cursor()
+        cur.execute(_sql("DELETE FROM debts WHERE company_id = ?"), (int(company_id),))
+        if df is not None and not df.empty:
+            rows = []
+            for _, r in df.iterrows():
+                due_s = _clean_date_str(r.get("due_date"))
+                rows.append((
+                    int(company_id),
+                    _clean_text(r.get("counterparty"), "Noma'lum hamkor"),
+                    _normalize_debt_type(r.get("debt_type")),
+                    _clean_num(r.get("amount"), 0.0),
+                    due_s,
+                    _normalize_debt_status(r.get("status"), due_s),
+                ))
+            cur.executemany(
+                _sql("INSERT INTO debts (company_id, counterparty, debt_type, amount, due_date, status) VALUES (?, ?, ?, ?, ?, ?)"),
+                rows,
+            )
+        conn.commit()
+    finally:
+        conn.close()
 
 
 def replace_inventory(company_id: int, df: pd.DataFrame):
     conn = get_conn()
-    conn.execute("DELETE FROM inventory WHERE company_id = ?", (int(company_id),))
-    if df is not None and not df.empty:
-        rows = []
-        for _, r in df.iterrows():
-            rows.append((
-                int(company_id),
-                _clean_text(r.get("item_name"), "Nomsiz tovar"),
-                _clean_text(r.get("category"), "Umumiy"),
-                _clean_num(r.get("qty"), 0.0),
-                _clean_num(r.get("unit_cost"), 0.0),
-                _clean_date_str(r.get("last_sale_date")),
-            ))
-        conn.executemany(
-            "INSERT INTO inventory (company_id, item_name, category, qty, unit_cost, last_sale_date) VALUES (?, ?, ?, ?, ?, ?)",
-            rows,
-        )
-    conn.commit()
-    conn.close()
+    try:
+        cur = conn.cursor()
+        cur.execute(_sql("DELETE FROM inventory WHERE company_id = ?"), (int(company_id),))
+        if df is not None and not df.empty:
+            rows = []
+            for _, r in df.iterrows():
+                rows.append((
+                    int(company_id),
+                    _clean_text(r.get("item_name"), "Nomsiz tovar"),
+                    _clean_text(r.get("category"), "Umumiy"),
+                    _clean_num(r.get("qty"), 0.0),
+                    _clean_num(r.get("unit_cost"), 0.0),
+                    _clean_date_str(r.get("last_sale_date")),
+                ))
+            cur.executemany(
+                _sql("INSERT INTO inventory (company_id, item_name, category, qty, unit_cost, last_sale_date) VALUES (?, ?, ?, ?, ?, ?)"),
+                rows,
+            )
+        conn.commit()
+    finally:
+        conn.close()
 
 
 def load_profile(company_id: int) -> dict:
     conn = get_conn()
-    row = conn.execute("SELECT * FROM company_profile WHERE company_id = ?", (int(company_id),)).fetchone()
-    conn.close()
-    res = dict(DEFAULT_PROFILE)
-    if row is not None:
-        for k in DEFAULT_PROFILE:
-            if k in row.keys() and row[k] is not None:
-                res[k] = row[k]
-    return res
+    try:
+        cur = conn.cursor()
+        cur.execute(_sql("SELECT * FROM company_profile WHERE company_id = ?"), (int(company_id),))
+        row = _fetch_one_dict(cur)
+        res = dict(DEFAULT_PROFILE)
+        if row is not None:
+            for k in DEFAULT_PROFILE:
+                if k in row and row[k] is not None:
+                    res[k] = row[k]
+        return res
+    finally:
+        conn.close()
 
 
 def save_profile(company_id: int, data: dict):
     conn = get_conn()
-    conn.execute(
-        """
-        INSERT INTO company_profile (
-            company_id, davr_kun, jami_mijozlar, yangi_mijozlar, qayta_mijozlar,
-            reklama_xarajati, mijoz_davomiyligi_oy, top3_mijoz_ulushi,
-            xodimlar_soni, oylik_fondi, ketgan_xodimlar, reja_bajarilishi,
-            brak_qaytarilish, bajarilish_vaqti_kun, quvvat_bandligi, asosiy_yetkazuvchi_ulushi
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(company_id) DO UPDATE SET
-            davr_kun=excluded.davr_kun,
-            jami_mijozlar=excluded.jami_mijozlar,
-            yangi_mijozlar=excluded.yangi_mijozlar,
-            qayta_mijozlar=excluded.qayta_mijozlar,
-            reklama_xarajati=excluded.reklama_xarajati,
-            mijoz_davomiyligi_oy=excluded.mijoz_davomiyligi_oy,
-            top3_mijoz_ulushi=excluded.top3_mijoz_ulushi,
-            xodimlar_soni=excluded.xodimlar_soni,
-            oylik_fondi=excluded.oylik_fondi,
-            ketgan_xodimlar=excluded.ketgan_xodimlar,
-            reja_bajarilishi=excluded.reja_bajarilishi,
-            brak_qaytarilish=excluded.brak_qaytarilish,
-            bajarilish_vaqti_kun=excluded.bajarilish_vaqti_kun,
-            quvvat_bandligi=excluded.quvvat_bandligi,
-            asosiy_yetkazuvchi_ulushi=excluded.asosiy_yetkazuvchi_ulushi
-        """,
-        (
-            int(company_id),
-            int(data["davr_kun"]),
-            int(data["jami_mijozlar"]),
-            int(data["yangi_mijozlar"]),
-            int(data["qayta_mijozlar"]),
-            float(data["reklama_xarajati"]),
-            float(data["mijoz_davomiyligi_oy"]),
-            float(data["top3_mijoz_ulushi"]),
-            int(data["xodimlar_soni"]),
-            float(data["oylik_fondi"]),
-            int(data["ketgan_xodimlar"]),
-            float(data["reja_bajarilishi"]),
-            float(data["brak_qaytarilish"]),
-            float(data["bajarilish_vaqti_kun"]),
-            float(data["quvvat_bandligi"]),
-            float(data["asosiy_yetkazuvchi_ulushi"]),
-        ),
-    )
-    conn.commit()
-    conn.close()
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            _sql(
+                """
+                INSERT INTO company_profile (
+                    company_id, davr_kun, jami_mijozlar, yangi_mijozlar, qayta_mijozlar,
+                    reklama_xarajati, mijoz_davomiyligi_oy, top3_mijoz_ulushi,
+                    xodimlar_soni, oylik_fondi, ketgan_xodimlar, reja_bajarilishi,
+                    brak_qaytarilish, bajarilish_vaqti_kun, quvvat_bandligi, asosiy_yetkazuvchi_ulushi
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(company_id) DO UPDATE SET
+                    davr_kun=excluded.davr_kun,
+                    jami_mijozlar=excluded.jami_mijozlar,
+                    yangi_mijozlar=excluded.yangi_mijozlar,
+                    qayta_mijozlar=excluded.qayta_mijozlar,
+                    reklama_xarajati=excluded.reklama_xarajati,
+                    mijoz_davomiyligi_oy=excluded.mijoz_davomiyligi_oy,
+                    top3_mijoz_ulushi=excluded.top3_mijoz_ulushi,
+                    xodimlar_soni=excluded.xodimlar_soni,
+                    oylik_fondi=excluded.oylik_fondi,
+                    ketgan_xodimlar=excluded.ketgan_xodimlar,
+                    reja_bajarilishi=excluded.reja_bajarilishi,
+                    brak_qaytarilish=excluded.brak_qaytarilish,
+                    bajarilish_vaqti_kun=excluded.bajarilish_vaqti_kun,
+                    quvvat_bandligi=excluded.quvvat_bandligi,
+                    asosiy_yetkazuvchi_ulushi=excluded.asosiy_yetkazuvchi_ulushi
+                """
+            ),
+            (
+                int(company_id),
+                int(data["davr_kun"]),
+                int(data["jami_mijozlar"]),
+                int(data["yangi_mijozlar"]),
+                int(data["qayta_mijozlar"]),
+                float(data["reklama_xarajati"]),
+                float(data["mijoz_davomiyligi_oy"]),
+                float(data["top3_mijoz_ulushi"]),
+                int(data["xodimlar_soni"]),
+                float(data["oylik_fondi"]),
+                int(data["ketgan_xodimlar"]),
+                float(data["reja_bajarilishi"]),
+                float(data["brak_qaytarilish"]),
+                float(data["bajarilish_vaqti_kun"]),
+                float(data["quvvat_bandligi"]),
+                float(data["asosiy_yetkazuvchi_ulushi"]),
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
 
 
 # =========================================================
@@ -859,9 +1192,12 @@ def load_demo_data(company_id: int):
     replace_debts(company_id, debts_df)
     replace_inventory(company_id, inv_df)
     conn = get_conn()
-    conn.execute("UPDATE companies SET cash_balance = ? WHERE id = ?", (45_000_000.0, int(company_id)))
-    conn.commit()
-    conn.close()
+    try:
+        cur = conn.cursor()
+        cur.execute(_sql("UPDATE companies SET cash_balance = ? WHERE id = ?"), (45_000_000.0, int(company_id)))
+        conn.commit()
+    finally:
+        conn.close()
     save_profile(company_id, {
         **DEFAULT_PROFILE,
         "top3_mijoz_ulushi": 52.0,
@@ -1589,6 +1925,16 @@ def render_issue_card(idx: int, item: dict):
     )
 
 
+def render_db_status_badge():
+    if _is_postgres():
+        st.markdown('<div class="db-pill db-cloud">☁️ Bulutli baza: Supabase (Faol)</div>', unsafe_allow_html=True)
+    else:
+        st.markdown('<div class="db-pill db-local">💾 Vaqtinchalik baza (SQLite)</div>', unsafe_allow_html=True)
+        if _DB_RUNTIME.get("error"):
+            with st.expander("⚠️ Supabase ulanish xatosi"):
+                st.caption(_DB_RUNTIME["error"])
+
+
 def render_auth_screen():
     """Shaxsiy kabinetga kirish, ro'yxatdan o'tish va alohida mehmon rejimi ekrani."""
     _, center, _ = st.columns([1, 1.45, 1])
@@ -1602,6 +1948,8 @@ def render_auth_screen():
             """,
             unsafe_allow_html=True,
         )
+
+        render_db_status_badge()
 
         tab_login, tab_reg = st.tabs(["🔑 Shaxsiy kabinetga kirish", "📝 Ro'yxatdan o'tish"])
 
@@ -1673,7 +2021,6 @@ def main():
     with st.sidebar:
         st.markdown("## 📊 Biznes Yordamchi")
 
-        # Foydalanuvchi shaxsiy kabinet kartasi
         role_label = "Vaqtinchalik mehmon rejimi" if is_guest else f"Login: @{user['username']}"
         st.markdown(
             f"""
@@ -1684,6 +2031,7 @@ def main():
             """,
             unsafe_allow_html=True,
         )
+        render_db_status_badge()
 
         if is_guest:
             st.info("Ma'lumotlaringiz doimiy saqlanishi uchun chiqib ro'yxatdan o'ting.")
@@ -1760,11 +2108,8 @@ def main():
             st.session_state.pop("current_user", None)
             st.rerun()
 
-    # Ma'lumotlarni yuklash va hisoblash
-    tx_df = load_table("transactions", company["id"])
-    debts_df = load_table("debts", company["id"])
-    inv_df = load_table("inventory", company["id"])
-    prof = load_profile(company["id"])
+    # Ma'lumotlarni bitta ulanishda tezkor yuklash va hisoblash
+    tx_df, debts_df, inv_df, prof = load_company_bundle(company["id"])
     res = compute_full_analysis(company, tx_df, debts_df, inv_df, prof)
     curr = company["currency"]
 
