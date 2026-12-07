@@ -5,3 +5,5 @@ plotly
 openpyxl
 fpdf2
 pg8000
+cryptography
+matplotlib
