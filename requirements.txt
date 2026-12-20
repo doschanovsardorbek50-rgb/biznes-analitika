@@ -4,6 +4,7 @@ numpy
 plotly
 openpyxl
 fpdf2
+psycopg[binary]
 pg8000
 cryptography
 matplotlib
