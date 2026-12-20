@@ -460,8 +460,55 @@ def _sql(query: str) -> str:
 def _is_unique_violation(exc: Exception) -> bool:
     if isinstance(exc, sqlite3.IntegrityError):
         return True
+    if getattr(exc, "sqlstate", None) == "23505":
+        return True
+    if type(exc).__name__ == "UniqueViolation":
+        return True
     msg = str(exc).lower()
-    return any(k in msg for k in ("23505", "unique", "duplicate key"))
+    return any(k in msg for k in ("23505", "unique", "duplicate key", "uniqueviolation"))
+
+
+_PG_SERIAL_TABLES = (
+    "users",
+    "companies",
+    "company_members",
+    "transactions",
+    "fixed_expenses",
+    "debts",
+    "inventory",
+)
+
+
+def _sync_pg_sequences(conn, tables=None, force: bool = False):
+    """
+    PostgreSQL SERIAL sequence'larini MAX(id) ga moslashtiradi.
+    CSV import yoki bazani ko'chirishdan keyingi id=1 to'qnashuv (UniqueViolation)
+    xatosining oldini oladi.
+    """
+    if not force and not is_postgres():
+        return
+    cur = conn.cursor()
+    for tbl in (tables or _PG_SERIAL_TABLES):
+        try:
+            cur.execute("SELECT pg_get_serial_sequence(%s, 'id')", (tbl,))
+            seq_row = cur.fetchone()
+            seq_name = seq_row[0] if seq_row else None
+            if not seq_name:
+                continue
+            cur.execute(
+                f"SELECT setval(%s, COALESCE((SELECT MAX(id) FROM {tbl}), 1), "
+                f"EXISTS (SELECT 1 FROM {tbl}))",
+                (seq_name,),
+            )
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+    try:
+        conn.commit()
+    except Exception:
+        pass
 
 
 def get_conn():
@@ -795,6 +842,7 @@ def _create_pg_tables(conn):
     ):
         cur.execute(idx_sql)
     conn.commit()
+    _sync_pg_sequences(conn, force=True)
 
 
 def _create_sqlite_tables(conn):
@@ -1098,21 +1146,32 @@ def register_user(username: str, full_name: str, password: str) -> tuple:
         return False, "Parol kamida 4 ta belgidan iborat bo'lishi kerak.", None
 
     pw_hash = hash_password(password)
-    try:
-        with borrow_conn() as conn:
-            uid = _insert_and_get_id(
-                conn,
-                "INSERT INTO users (username, full_name, password_hash, is_guest, created_at) VALUES (?, ?, ?, 0, ?)",
-                (uname, fname, pw_hash, datetime.now().isoformat()),
-            )
-            conn.commit()
-        invalidate_cache(user_id=uid, scope="user")
-        user = {"id": uid, "username": uname, "full_name": fname, "is_guest": 0}
-        return True, "Ro'yxatdan muvaffaqiyatli o'tdingiz!", user
-    except Exception as exc:
-        if _is_unique_violation(exc):
-            return False, "Bu login allaqachon band. Boshqa login tanlang.", None
-        return False, f"Ro'yxatdan o'tishda xatolik: {exc}", None
+    now_s = datetime.now().isoformat()
+    for attempt in range(2):
+        try:
+            with borrow_conn() as conn:
+                uid = _insert_and_get_id(
+                    conn,
+                    "INSERT INTO users (username, full_name, password_hash, is_guest, created_at) VALUES (?, ?, ?, 0, ?)",
+                    (uname, fname, pw_hash, now_s),
+                )
+                conn.commit()
+            invalidate_cache(user_id=uid, scope="user")
+            user = {"id": uid, "username": uname, "full_name": fname, "is_guest": 0}
+            return True, "Ro'yxatdan muvaffaqiyatli o'tdingiz!", user
+        except Exception as exc:
+            if _is_unique_violation(exc):
+                if attempt == 0 and is_postgres():
+                    with borrow_conn() as conn:
+                        cur = conn.cursor()
+                        _exec(cur, _sql("SELECT id FROM users WHERE username = ?"), (uname,))
+                        exists = cur.fetchone() is not None
+                        conn.rollback()
+                        if not exists:
+                            _sync_pg_sequences(conn, tables=("users",))
+                            continue
+                return False, "Bu login allaqachon band. Boshqa login tanlang.", None
+            return False, f"Ro'yxatdan o'tishda xatolik: {exc}", None
 
 
 def authenticate_user(username: str, password: str) -> tuple:
@@ -1142,13 +1201,24 @@ def create_guest_session_user() -> dict:
     cleanup_old_guests(48)
     guest_uname = f"mehmon_{secrets.token_hex(4)}"
     pw_hash = hash_password(secrets.token_hex(8))
-    with borrow_conn() as conn:
-        uid = _insert_and_get_id(
-            conn,
-            "INSERT INTO users (username, full_name, password_hash, is_guest, created_at) VALUES (?, ?, ?, 1, ?)",
-            (guest_uname, "Mehmon foydalanuvchi", pw_hash, datetime.now().isoformat()),
-        )
-        conn.commit()
+    now_s = datetime.now().isoformat()
+    uid = None
+    for attempt in range(2):
+        try:
+            with borrow_conn() as conn:
+                uid = _insert_and_get_id(
+                    conn,
+                    "INSERT INTO users (username, full_name, password_hash, is_guest, created_at) VALUES (?, ?, ?, 1, ?)",
+                    (guest_uname, "Mehmon foydalanuvchi", pw_hash, now_s),
+                )
+                conn.commit()
+            break
+        except Exception as exc:
+            if _is_unique_violation(exc) and attempt == 0 and is_postgres():
+                with borrow_conn() as conn:
+                    _sync_pg_sequences(conn, tables=("users",))
+                continue
+            raise
 
     cid = ensure_default_company(uid, default_name="Namuna Korxona")
     load_demo_data(cid)
@@ -1175,19 +1245,68 @@ def change_user_password(user_id: int, old_password: str, new_password: str) -> 
 # =========================================================
 # 5. KORXONALAR VA JAMOA ROLLARI (RBAC: RAHBAR / BUXGALTER)
 # =========================================================
+def _find_any_company_id_direct(conn, user_id: int):
+    uid = int(user_id)
+    cur = conn.cursor()
+    _exec(cur, _sql("SELECT id FROM companies WHERE user_id = ? ORDER BY id ASC LIMIT 1"), (uid,))
+    row = cur.fetchone()
+    if row is not None:
+        return int(row[0])
+    _exec(cur, _sql("SELECT company_id FROM company_members WHERE user_id = ? ORDER BY company_id ASC LIMIT 1"), (uid,))
+    row = cur.fetchone()
+    return int(row[0]) if row is not None else None
+
+
 def ensure_default_company(user_id: int, default_name: str = "Mening Korxonam") -> int:
-    existing = list_companies(user_id)
+    uid = int(user_id)
+    existing = list_companies(uid)
     if existing:
         return int(existing[0]["id"])
-    with borrow_conn() as conn:
-        cid = _insert_and_get_id(
-            conn,
-            "INSERT INTO companies (user_id, name, sector, currency, cash_balance, tax_regime, include_payroll_tax, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            (int(user_id), default_name, "Savdo (Do'kon / Ulgurji)", "so'm", 45_000_000.0, SOLIQ_REJIMLARI[0], 1, datetime.now().isoformat()),
-        )
-        conn.commit()
-    invalidate_cache(scope="companies_global")
-    return cid
+
+    # Kesh eskirgan bo'lishi mumkin — INSERT dan oldin bazadan to'g'ridan-to'g'ri tekshiramiz
+    for attempt in range(2):
+        try:
+            with borrow_conn() as conn:
+                direct_id = _find_any_company_id_direct(conn, uid)
+                if direct_id is not None:
+                    if is_postgres():
+                        try:
+                            conn.rollback()
+                        except Exception:
+                            pass
+                    invalidate_cache(scope="companies_global")
+                    return direct_id
+
+                cid = _insert_and_get_id(
+                    conn,
+                    "INSERT INTO companies (user_id, name, sector, currency, cash_balance, tax_regime, include_payroll_tax, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (uid, default_name, "Savdo (Do'kon / Ulgurji)", "so'm", 45_000_000.0, SOLIQ_REJIMLARI[0], 1, datetime.now().isoformat()),
+                )
+                conn.commit()
+            invalidate_cache(scope="companies_global")
+            return cid
+        except Exception as exc:
+            if not _is_unique_violation(exc):
+                raise
+            # UniqueViolation: yo (user_id, name) parallel so'rovda qo'shilgan, yo companies_id_seq orqada qolgan
+            with borrow_conn() as conn:
+                direct_id = _find_any_company_id_direct(conn, uid)
+                if direct_id is not None:
+                    if is_postgres():
+                        try:
+                            conn.rollback()
+                        except Exception:
+                            pass
+                    invalidate_cache(scope="companies_global")
+                    return direct_id
+                if attempt == 0 and is_postgres():
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        pass
+                    _sync_pg_sequences(conn, tables=("companies",))
+                    continue
+                raise
 
 
 def _list_companies_raw(user_id: int) -> list:
@@ -1257,20 +1376,31 @@ def create_company(user_id: int, name: str, sector: str, currency: str, cash_bal
     if not clean:
         return False, "Korxona nomini kiriting."
     regime = tax_regime if tax_regime in SOLIQ_REJIMLARI else SOLIQ_REJIMLARI[0]
-    try:
-        with borrow_conn() as conn:
-            _insert_and_get_id(
-                conn,
-                "INSERT INTO companies (user_id, name, sector, currency, cash_balance, tax_regime, include_payroll_tax, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                (int(user_id), clean, sector, currency, float(cash_balance), regime, 1, datetime.now().isoformat()),
-            )
-            conn.commit()
-        invalidate_cache(scope="companies_global")
-        return True, f"'{clean}' korxonasi qo'shildi."
-    except Exception as exc:
-        if _is_unique_violation(exc):
-            return False, "Sizda bu nomdagi korxona allaqachon mavjud."
-        return False, f"Korxona qo'shishda xatolik: {exc}"
+    now_s = datetime.now().isoformat()
+    for attempt in range(2):
+        try:
+            with borrow_conn() as conn:
+                _insert_and_get_id(
+                    conn,
+                    "INSERT INTO companies (user_id, name, sector, currency, cash_balance, tax_regime, include_payroll_tax, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (int(user_id), clean, sector, currency, float(cash_balance), regime, 1, now_s),
+                )
+                conn.commit()
+            invalidate_cache(scope="companies_global")
+            return True, f"'{clean}' korxonasi qo'shildi."
+        except Exception as exc:
+            if _is_unique_violation(exc):
+                if attempt == 0 and is_postgres():
+                    with borrow_conn() as conn:
+                        cur = conn.cursor()
+                        _exec(cur, _sql("SELECT id FROM companies WHERE user_id = ? AND name = ?"), (int(user_id), clean))
+                        exists = cur.fetchone() is not None
+                        conn.rollback()
+                        if not exists:
+                            _sync_pg_sequences(conn, tables=("companies",))
+                            continue
+                return False, "Sizda bu nomdagi korxona allaqachon mavjud."
+            return False, f"Korxona qo'shishda xatolik: {exc}"
 
 
 def update_company_cash(company_id: int, user_id: int, cash_balance: float):
